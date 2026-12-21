@@ -1,0 +1,18 @@
+# Build output & signing key (PRIVATE - jangan pernah commit)
+build/
+*.keystore
+
+# Kredensial lokal (hasil ekstraksi dari APK sendiri)
+src/sample/ptzsample/CloudConfig.java
+
+# Data pribadi dari device: screenshot, snapshot/record kamera, log
+pulled/
+pulled2/
+screen*.png
+*.log
+live_snapshot.jpg
+
+# Binary vendor / artefak besar (sediakan lokal dari iCSee milikmu)
+*.apk
+*.dex
+*.so

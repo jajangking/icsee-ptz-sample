@@ -1,0 +1,15 @@
+package sample.ptzsample;
+
+/**
+ * Template — copy to CloudConfig.java (gitignored) di salinan lokalmu
+ * dan isi dari ekstraksi iCSee milikmu sendiri:
+ * kelas o3.f, method D(int) mendecode Base64 string
+ * "xmeye;<appKey>;<appSecret>;2" yang dipisah ';'.
+ * Index: 0=uuid, 1=appKey, 2=appSecret, 3=moveCard.
+ */
+public final class CloudConfig {
+    public static final String UUID = "xmeye";
+    public static final String APP_KEY = "PUT_APP_KEY_HERE";
+    public static final String APP_SECRET = "PUT_APP_SECRET_HERE";
+    public static final int MOVE_CARD = 2;
+}
