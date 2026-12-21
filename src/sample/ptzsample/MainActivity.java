@@ -138,6 +138,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private boolean followEnabled = false;
     private int followType = -1;
     private Button followBtn;
+    private volatile boolean aiTestNext = false;
     private final Runnable followStop = new Runnable() {
         @Override public void run() {
             if (followType >= 0) {
@@ -419,7 +420,29 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 }
             }
         });
-        addSpaced(body, followBtn, 8);
+        Button testBtn = prettyButton("Tes AI Sekarang", C_BTN_SECONDARY, 13, 44);
+        testBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (playerHandle < 0) {
+                    log("AI TEST: belum play, tap Play Live dulu");
+                    return;
+                }
+                if (!aiEnabled) {
+                    log("AI TEST: Deteksi AI sedang OFF, nyalakan dulu");
+                    return;
+                }
+                aiTestNext = true;
+                log("AI TEST: mengambil frame... (gerakkan tangan/objek di depan kamera sekarang)");
+            }
+        });
+        LinearLayout followRow = new LinearLayout(this);
+        followBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(44), 1));
+        LinearLayout.LayoutParams testParams = new LinearLayout.LayoutParams(0, dp(44), 1);
+        testParams.leftMargin = dp(8);
+        testBtn.setLayoutParams(testParams);
+        followRow.addView(followBtn);
+        followRow.addView(testBtn);
+        addSpaced(body, followRow, 8);
 
         // Log debug di balik toggle agar tampilan utama bersih; isi log
         // tetap ditulis ke TextView + file sample.log seperti sebelumnya.
@@ -913,6 +936,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                         persons.toArray(new float[0][]);
             }
             runMotionDiff(bmp);
+            if (aiTestNext) {
+                aiTestNext = false;
+                AiOverlayView ov = surfaceView instanceof AiOverlayView ? (AiOverlayView) surfaceView : null;
+                log("AI TEST: model=" + (aiInterpFailed ? "GAGAL" : aiInterp != null ? "OK" : "-")
+                        + " orang=" + (ov != null ? ov.personBoxes.length : -1)
+                        + " gerak=" + (ov != null ? ov.motionBoxes.length : -1)
+                        + " zona=" + (ov != null && ov.zone != null ? "ada" : "tidak ada"));
+            }
             if (followEnabled) aiFollowTick();
         } catch (Throwable th) {
             log("AI process error: " + th);
