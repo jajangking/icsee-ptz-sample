@@ -132,6 +132,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile boolean aiInterpFailed = false;
     private volatile int aiInputSize = 320;
     private volatile String lastDetections = "";
+    private volatile float aiInScale = 0f;
+    private volatile int aiInZero = 0;
+    private volatile float[] lastMotionBox = null;
+    private volatile long lastMotionMs = 0;
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
     private Button aiToggleBtn;
     private Button zoneBtn;
@@ -925,6 +929,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 aiInterp = new Interpreter(model, new Interpreter.Options().setNumThreads(2));
                 int[] inShape = aiInterp.getInputTensor(0).shape();
                 aiInputSize = inShape.length > 1 ? inShape[1] : 320;
+                try {
+                    aiInScale = aiInterp.getInputTensor(0).quantizationParams().getScale();
+                    aiInZero = aiInterp.getInputTensor(0).quantizationParams().getZeroPoint();
+                } catch (Throwable ignored) {
+                }
                 StringBuilder shapes = new StringBuilder();
                 for (int oi = 0; oi < aiInterp.getOutputTensorCount(); oi++) {
                     shapes.append(" out").append(oi).append("=");
@@ -970,6 +979,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
     }
 
+    private int quantize(int px255) {
+        float real = px255 / 255f * 2f - 1f;
+        int q = Math.round(real / aiInScale) + aiInZero;
+        if (q < 0) q = 0;
+        if (q > 255) q = 255;
+        return q;
+    }
+
     private ArrayList<float[]> runPersonModel(Bitmap bmp) {
         ArrayList<float[]> out = new ArrayList<float[]>();
         Interpreter interp = ensureInterp();
@@ -982,10 +999,20 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (scaled != bmp) scaled.recycle();
             ByteBuffer input = ByteBuffer.allocateDirect(inSize * inSize * 3);
             input.order(ByteOrder.nativeOrder());
+            // Model int8 EfficientDet: input ternormalisasi [-1,1] lalu
+            // dikuantisasi dengan scale/zeroPoint tensor (terbaca saat load).
+            // Fallback byte mentah bila parameter tidak terbaca.
             for (int p : px) {
-                input.put((byte) ((p >> 16) & 0xFF));
-                input.put((byte) ((p >> 8) & 0xFF));
-                input.put((byte) (p & 0xFF));
+                int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+                if (aiInScale > 0) {
+                    input.put((byte) quantize(r));
+                    input.put((byte) quantize(g));
+                    input.put((byte) quantize(b));
+                } else {
+                    input.put((byte) r);
+                    input.put((byte) g);
+                    input.put((byte) b);
+                }
             }
             input.position(0);
             int maxDet = 25;
@@ -1010,22 +1037,24 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             ArrayList<float[]> tvs = new ArrayList<float[]>();
             StringBuilder allDet = new StringBuilder();
             for (int i = 0; i < count; i++) {
-                if (scores[0][i] >= 0.4f) {
+                float sc = scores[0][i];
+                int cls = (int) classes[0][i];
+                if (sc >= 0.25f) {
                     if (allDet.length() > 0) allDet.append(' ');
-                    allDet.append((int) classes[0][i]).append(':')
-                            .append(String.format("%.2f", scores[0][i]));
+                    allDet.append(cls).append(':').append(String.format("%.2f", sc));
                 }
                 // EfficientDet-Lite0: labelmap tanpa prefix latar, person = 0, tv = 71.
-                if (scores[0][i] < 0.45f) continue;
+                // Threshold orang diturunkan ke 0.30: skor model di scene IR
+                // malam memang rendah (0.2-0.4 untuk orang sungguhan).
+                boolean isPerson = cls == 0 && sc >= 0.30f;
+                boolean isTv = cls == 71 && sc >= 0.45f;
+                if (!isPerson && !isTv) continue;
                 float top = boxes[0][i][0], left = boxes[0][i][1];
                 float bottom = boxes[0][i][2], right = boxes[0][i][3];
                 float cx = (left + right) / 2f, cy = (top + bottom) / 2f;
                 if (!insideZone(cx, cy)) continue;
-                if ((int) classes[0][i] == 0) {
-                    out.add(new float[]{left, top, right, bottom});
-                } else if ((int) classes[0][i] == 71) {
-                    tvs.add(new float[]{left, top, right, bottom});
-                }
+                if (isPerson) out.add(new float[]{left, top, right, bottom});
+                else tvs.add(new float[]{left, top, right, bottom});
             }
             lastDetections = allDet.toString();
             if (surfaceView instanceof AiOverlayView) {
@@ -1086,8 +1115,18 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             float x1 = (float) minCx / cellsX, x2 = (float) (maxCx + 1) / cellsX;
             float y1 = (float) minCy / cellsY, y2 = (float) (maxCy + 1) / cellsY;
             if (insideZone((x1 + x2) / 2f, (y1 + y2) / 2f)) {
-                boxes.add(new float[]{x1, y1, x2, y2});
+                float[] mb = new float[]{x1, y1, x2, y2};
+                boxes.add(mb);
+                lastMotionBox = mb;
+                lastMotionMs = System.currentTimeMillis();
             }
+        }
+        // Kotak gerak menetap 2,5 detik agar tidak sekilas hilang.
+        if (boxes.isEmpty() && lastMotionBox != null
+                && System.currentTimeMillis() - lastMotionMs < 2500
+                && insideZone((lastMotionBox[0] + lastMotionBox[2]) / 2f,
+                        (lastMotionBox[1] + lastMotionBox[3]) / 2f)) {
+            boxes.add(lastMotionBox);
         }
         if (surfaceView instanceof AiOverlayView) {
             ((AiOverlayView) surfaceView).motionBoxes = boxes.toArray(new float[0][]);
