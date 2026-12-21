@@ -18,10 +18,14 @@ Berjalan di device (Infinix X6855, Android 16):
 - Login akun XM berhasil; token tersimpan via `SysGetCurLoginParams()`
   (bukan password!) dan auto-login saat aplikasi dibuka lagi.
 - PTZ bergerak (`DevPTZControl`, speed 1 = paling pelan, ada tombol STOP).
-- Gambar tampil lewat polling `MediaSnapImage` → `ImageView` (~300 ms).
-  Jalur GL drawer native SDK (`CYUVDrawer`/`GLSurfaceView20`) **belum**
-  berhasil menggambar di sampel ini walau decode + texture setup jalan —
-  ini pekerjaan lanjutan yang terbuka (stream aslinya 12 fps).
+- Live streaming asli lewat GL drawer native SDK
+  (`CYUVDrawer`/`GLSurfaceView20`, 12 fps stream utama 1920×1080).
+  Kunci yang sempat membuat layar hitam berlapis: urutan
+  `SetIntAttr(10015,1)` tepat setelah `MediaRealPlayEx`
+  (log native `View visual[bDrawView:1]`), mode render `WHEN_DIRTY`
+  bawaan view (native memanggil `ReDraw()` per frame), dan
+  `setZOrderOnTop(true)` agar surface GL tidak tertutup window
+  background tema opaque. Detail di laporan RE §14 iterasi v8.
 - Snapshot JPG dan Record MP4 tersimpan di
   `Android/data/sample.ptzsample/files/icsee-sample/`.
 
@@ -37,7 +41,11 @@ Tidak pakai Gradle. Yang dibutuhkan:
   - `$ICSEE_DIR/dex_extract/classes*.dex`
   - `$ICSEE_DIR/native/arm64/lib/arm64-v8a/{libFunSDK,libvrsoft,libfisheye}.so`
 - `src/sample/ptzsample/CloudConfig.java` — salin dari
-  `CloudConfig.java.example`, isi dari decode `o3.f.D()` di dex iCSee milikmu.
+  `CloudConfig.java.example`. Sekarang hanya fallback: nilai utama
+  diturunkan runtime persis `g3.f` iCSee 7.9.5 — baca asset
+  `banner_res/ic_banner_main.png`, dekripsi via
+  `FunSDK.hello("com.xm.csee","79531","",payload)` → JSON
+  `cnAndroid.appKey/appSecret` (bundel `build.sh` menyertakan asset itu).
   File ini sengaja di-gitignore.
 
 ## Build & install
@@ -51,9 +59,10 @@ adb shell am start -n sample.ptzsample/.MainActivity
 ```
 
 `build.sh` menyusun: stub API (`src/stub/`, hanya compile-time) → compile
-sampel (`src/sample/`) → `d8` → `aapt2 link` manifest+assets → gabung
-8 dex asli iCSee (`classes.dex`…`classes8.dex`) + dex sampel sebagai
-`classes9.dex` + 3 `.so` → sign key debug lokal.
+sampel (`src/sample/`, `--release 17`) → `d8` → `aapt2 link` manifest+assets →
+gabung dex asli iCSee (`classes.dex`… runtut mengikuti jumlah di
+`$ICSEE_DIR/dex_extract`) + dex sampel sebagai nomor berikutnya (loader
+berhenti di nomor DEX yang hilang) + 3 `.so` → sign key debug lokal.
 
 ## Cara pakai
 

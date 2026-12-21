@@ -2,10 +2,7 @@ package sample.ptzsample;
 
 import android.app.Activity;
 import android.content.SharedPreferences;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
-import android.opengl.GLSurfaceView;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -20,7 +17,6 @@ import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -46,8 +42,14 @@ import java.util.regex.Pattern;
  * API yang dipakai (dari decompile iCSee):
  *  - login presenter D4.c.loginByXMAccount -> FunSDK.SysGetDevList(hUser, G.ToURLString(user), pwd, 0)
  *    hasil async msg.what == 5000 (SYS_GET_DEV_INFO_BY_USER), arg1 >= 0 = sukses.
- *  - live player a7.b -> FunSDK.MediaRealPlayEx(hUser, devId, channel, streamType, shared, surfaceView, 0)
- *    return value = player handle.
+ *  - live player b7.b.y2 (iCSee 7.9.5) -> FunSDK.MediaRealPlayEx(hUser, devId, channel, 0, shared=false, glSurfaceView20, 0)
+ *    lalu hanya SetIntAttr(handle, 10012, 100). Frame digambar native:
+ *    CYUVDrawer DeliverFrame -> GLSurfaceView20.ReDraw() (requestRender,
+ *    mode WHEN_DIRTY bawaan view) -> onDrawFrame -> DrawNative.
+ *    MediaSetPlayView/10020/10015 hanya di jalur PRELOAD (b7.b.x2), bukan live
+ *    normal — memakainya di live normal membuat drawer tidak menggambar.
+ *    MediaSetPlayViewAttr fullscreen (XMMediaPlayer.h1/E) dipanggil
+ *    MonitorActivity.aa saat single-window, meniru sampel di startPlay.
  *  - snapshot XMMediaPlayer.i/j -> FunSDK.MediaSnapImage(player, path.jpg, 0)
  *  - record XMMediaPlayer -> FunSDK.MediaStartRecord(player, path.mp4, 0) / MediaStopRecord(player, 0)
  *  - PTZ MonitorBottomPresenter.W -> FunSDK.DevPTZControl(hUser, devId, channel, controlType, startStop, speed, 0)
@@ -72,18 +74,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // itu (di GLSurfaceView20 asli, classes5.dex) -> SIGSEGV di DeliverFrame.
     private GLSurfaceView20 surfaceView;
     private Button recordBtn;
-    private ImageView snapView;
-    private boolean snapInFlight = false;
-    private long snapRequestMs = 0;
     private String playingDevId = "";
     private int lastPtzType = -1;
     private int lastPtzSpeed = 1;
-    private long lastSnapDoneMs = 0;
-    private int snapDoneCount = 0;
 
     private int hUser = 0;
     private int playerHandle = -1;
     private boolean surfaceReady = false;
+    private boolean surfaceSized = false;
     private boolean playRequested = false;
     private boolean recording = false;
     private boolean devListRequested = false;
@@ -93,26 +91,6 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private SharedPreferences prefs;
     private int mediaStatCount = 0;
 
-    // Polling snapshot untuk ImageView: MediaSnapImage async,
-    // selesai di-callback msg 5507 (str = path file).
-    private final Runnable snapPoll = new Runnable() {
-        @Override public void run() {
-            if (!playRequested || playerHandle < 0) return;
-            long now = System.currentTimeMillis();
-            if (snapInFlight && now - snapRequestMs > 3000) snapInFlight = false;
-            if (!snapInFlight) {
-                snapInFlight = true;
-                snapRequestMs = now;
-                File tmp = new File(outDir, "live_snapshot.jpg");
-                int r = FunSDK.MediaSnapImage(playerHandle, tmp.getAbsolutePath(), 0);
-                if (r < 0) {
-                    snapInFlight = false;
-                    log("snapPoll MediaSnapImage ret=" + r);
-                }
-            }
-            mainHandler.postDelayed(this, 300);
-        }
-    };
     private String currentDevId = "";
     private File outDir;
     private File logFile;
@@ -224,10 +202,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
 
         surfaceView = new GLSurfaceView20(this);
         surfaceView.getHolder().addCallback(this);
-        surfaceView.setBackgroundColor(Color.BLACK);
-        // Asli: WHEN_DIRTY + ReDraw() native per frame. Paksa CONTINUOUS
-        // untuk sampel ini supaya tidak bergantung pada ReDraw/JNI timing.
-        surfaceView.setRenderMode(GLSurfaceView.RENDERMODE_CONTINUOUSLY);
+        // Framebuffer GL terbukti berisi gambar (probe glReadPixels), tapi
+        // di layar hitam: surface tertutup window background/z-order.
+        surfaceView.setZOrderOnTop(true);
+        // JANGAN override render mode: GLSurfaceView20.init() memasang
+        // WHEN_DIRTY (0) + renderer sendiri; native DeliverFrame memanggil
+        // ReDraw() -> requestRender() per frame. CONTINUOUSLY memanggil
+        // DrawNative terus-menerus di sela frame dan layar jadi hitam.
         prefs = getSharedPreferences("sample_login", MODE_PRIVATE);
         String savedUser = prefs.getString("username", "");
         if (savedUser.length() > 0) userEt.setText(savedUser);
@@ -236,22 +217,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         LinearLayout.LayoutParams svParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 420);
         surfaceView.setLayoutParams(svParams);
-        // Kotak video: GLSurfaceView20 (drawer native) di bawah,
-        // ImageView dari MediaSnapImage di atasnya sebagai jalur tampil
-        // yang terbukti jalan di sampel ini (GL drawer SDK di device ini
-        // tidak kunjung menggambar walau decode/texture setup OK).
+        // Kotak video: HANYA GLSurfaceView20 (live streaming native).
+        // Dulu ImageView snapshot-poll ditaruh di atasnya — selain bukan
+        // live stream, view hitam opaque itu menutupi permukaan GL.
         FrameLayout videoBox = new FrameLayout(this);
         videoBox.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 420));
         surfaceView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         videoBox.addView(surfaceView);
-        snapView = new ImageView(this);
-        snapView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        snapView.setBackgroundColor(Color.BLACK);
-        snapView.setVisibility(View.INVISIBLE);
-        videoBox.addView(snapView, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(videoBox);
 
         // Baris PTZ: ▲ / ◀ ▶ / ▼ — speed 1 (paling pelan): sekali tap =
@@ -380,8 +354,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         int tr = FunSDK.SysGetDevEncToken(hUser, dev, 0);
         log("SysGetDevEncToken ret=" + tr);
         playRequested = true;
-        if (surfaceReady) startPlay();
-        else log("Surface belum siap, play menunggu surfaceCreated...");
+        if (surfaceSized) startPlay();
+        else log("Surface belum siap, play menunggu surfaceChanged (ukuran terpasang)...");
     }
 
     private synchronized void startPlay() {
@@ -397,22 +371,18 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         playingDevId = currentDevId;
         log("MediaRealPlayEx dev=" + currentDevId + " ret/handle=" + ph);
         if (ph >= 0) {
-            // Urutan a7.b.x2() + MonitorActivity.h1(fullscreen) yang wajib
-            // ada supaya CYUVDrawer benar-benar menggambar frame:
-            // tanpa play_view attr (render_enable) gambar hitam walau
-            // stream/decode/GL texture semua jalan.
-            int rv = FunSDK.MediaSetPlayView(ph, surfaceView, 0);
-            log("MediaSetPlayView ret=" + rv);
-            String attr = "{\"play_view\":{\"coord_vertices\":{\"left\":0,\"right\":1,\"top\":1,\"bottom\":0},\"render_enable\":true}}";
-            int ra = FunSDK.MediaSetPlayViewAttr(ph, surfaceView, attr);
-            log("MediaSetPlayViewAttr(fullscreen,render_enable=true) ret=" + ra);
-            log("SetIntAttr(10020 SET_PLAYER_USER=" + hUser + ") ret=" + FunSDK.SetIntAttr(ph, 10020, hUser));
+            // Urutan terbukti dari log native app asli (tepat sesudah
+            // MediaRealPlayEx, thread yang sama): SetIntAttr(10015,1) ->
+            // "View visual[bDrawView:1]", lalu SetIntAttr(10012,100).
+            // Tanpa 10015, decoder tidak menyerahkan frame ke CYUVDrawer:
+            // stream/decode/snapshot sehat tapi layar GL hitam (terbukti di
+            // device). JANGAN MediaSetPlayView (jalur preload b7.b.x2).
             log("SetIntAttr(10015 visual=1) ret=" + FunSDK.SetIntAttr(ph, 10015, 1));
             log("SetIntAttr(10012 volume=100) ret=" + FunSDK.SetIntAttr(ph, 10012, 100));
-            snapView.setVisibility(View.VISIBLE);
-            mainHandler.removeCallbacks(snapPoll);
-            mainHandler.post(snapPoll);
-            log("snapPoll mulai (tampil via MediaSnapImage -> ImageView)");
+            // Log native app asli: TANPA MediaSetPlayViewAttr saat play mulai
+            // (attr hanya dipasang MonitorActivity.aa saat layout single-window
+            // berubah). Fluency dipasang handler 5517 asli (MediaSetFluency 3):
+            log("MediaSetFluency(3) ret=" + FunSDK.MediaSetFluency(ph, 3, 0));
         }
     }
 
@@ -489,31 +459,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 + " pDataStr=[ " + pStr + " ]");
 
         if (message.what == 5507) {
-            // MediaSnapImage selesai: mc.str = path jpg. Decode di thread
-            // lain, tampilkan di ImageView.
-            snapInFlight = false;
-            snapDoneCount++;
-            long nowMs = System.currentTimeMillis();
-            if (lastSnapDoneMs > 0 && snapDoneCount % 20 == 0) {
-                log("snap display: " + snapDoneCount + " frame, interval terakhir "
-                        + (nowMs - lastSnapDoneMs) + " ms");
-            }
-            lastSnapDoneMs = nowMs;
-            final String path = mc != null ? mc.str : null;
-            if (path != null && path.length() > 0) {
-                new Thread(new Runnable() {
-                    @Override public void run() {
-                        final Bitmap bmp = BitmapFactory.decodeFile(path);
-                        if (bmp != null) {
-                            mainHandler.post(new Runnable() {
-                                @Override public void run() {
-                                    if (snapView != null) snapView.setImageBitmap(bmp);
-                                }
-                            });
-                        }
-                    }
-                }).start();
-            }
+            // MediaSnapImage selesai: mc.str = path jpg. Hanya untuk tombol
+            // SNAPSHOT manual — live view tidak lagi memakai jalur ini
+            // (sebelumnya polling snapshot tiap 300 ms ke ImageView).
+            log("MediaSnapImage selesai path=" + (mc != null ? mc.str : null));
             return 0;
         }
         if (message.what == MSG_SYS_GET_DEV_INFO_BY_USER) {
@@ -600,20 +549,26 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     @Override public void surfaceCreated(SurfaceHolder holder) {
         surfaceReady = true;
         log("surfaceCreated");
-        if (playRequested) startPlay();
     }
 
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        // Mulai play setelah ukuran surface terpasang (viewWidth/Height
+        // GLSurfaceView20 terisi di onSurfaceChanged GL-nya) — meniru app
+        // asli yang RealPlay setelah window terpasang di layout.
+        if (width > 0 && height > 0) {
+            surfaceSized = true;
+            if (playRequested && playerHandle < 0) startPlay();
+        }
     }
 
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
+        surfaceSized = false;
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        mainHandler.removeCallbacks(snapPoll);
         try {
             if (playerHandle >= 0) {
                 FunSDK.MediaStop(playerHandle);

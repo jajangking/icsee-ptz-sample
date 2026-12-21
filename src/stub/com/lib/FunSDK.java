@@ -33,6 +33,7 @@ public class FunSDK {
     public static native int MediaSetPlayView(int i10, Object obj, int i11);
     public static native int MediaSetPlayViewAttr(int i10, Object obj, String str);
     public static native int SetIntAttr(int i10, int i11, int i12);
+    public static native int MediaSetFluency(int i10, int i11, int i12);
     public static native int MediaSnapImage(int i10, String str, int i11);
     public static native int MediaStartRecord(int i10, String str, int i11);
     public static native int MediaStopRecord(int i10, int i11);
@@ -50,4 +51,5 @@ public class FunSDK {
     public static native void SetLogFileMaxLen(int i10);
     public static native String SysGetCurLoginParams();
     public static native int SysInitLocal(String str);
+    public static native String hello(String str, String str2, String str3, String str4);
 }

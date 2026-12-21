@@ -17,7 +17,7 @@ mkdir -p "$BUILD/stub-classes" "$BUILD/sample-classes" "$BUILD/dex" \
          "$STAGE/assets" "$STAGE/lib/arm64-v8a"
 
 echo "== assets + libs dari iCSee =="
-unzip -qo "$ICSEE/apk/base.apk" 'assets/language/*' 'assets/key/*' -d "$BUILD/assets_extract"
+unzip -qo "$ICSEE/apk/base.apk" 'assets/language/*' 'assets/key/*' 'assets/banner_res/*' -d "$BUILD/assets_extract"
 cp -r "$BUILD/assets_extract/assets/"* "$STAGE/assets/"
 cp "$ICSEE/native/arm64/lib/arm64-v8a/libFunSDK.so" \
    "$ICSEE/native/arm64/lib/arm64-v8a/libvrsoft.so" \
@@ -26,19 +26,22 @@ cp "$ICSEE/native/arm64/lib/arm64-v8a/libFunSDK.so" \
 
 echo "== compile stub (hanya untuk javac/d8 --lib) =="
 find src/stub -name '*.java' > "$BUILD/stub.list"
-javac -cp "$AJAR" -d "$BUILD/stub-classes" @"$BUILD/stub.list"
+javac --release 17 -cp "$AJAR" -d "$BUILD/stub-classes" @"$BUILD/stub.list"
 jar cf "$BUILD/stub.jar" -C "$BUILD/stub-classes" .
 
 echo "== compile sampel =="
 find src/sample -name '*.java' > "$BUILD/sample.list"
-javac -cp "$AJAR:$BUILD/stub.jar" -d "$BUILD/sample-classes" @"$BUILD/sample.list"
+javac --release 17 -cp "$AJAR:$BUILD/stub.jar" -d "$BUILD/sample-classes" @"$BUILD/sample.list"
 jar cf "$BUILD/sample.jar" -C "$BUILD/sample-classes" .
 
-echo "== d8 sampel -> classes9.dex =="
+# Nomor dex sampel harus RUNTUT setelah dex asli: loader berhenti di
+# nomor yang hilang (7.9.5_G hanya 7 dex -> sampel classes8.dex, bukan 9).
+NEXT_DEX=$(( $(ls "$ICSEE/dex_extract"/classes*.dex | wc -l) + 1 ))
+echo "== d8 sampel -> classes${NEXT_DEX}.dex =="
 d8 --lib "$AJAR" --lib "$BUILD/stub.jar" --min-api 24 --output "$BUILD/dex" "$BUILD/sample.jar"
-cp "$BUILD/dex/classes.dex" "$STAGE/classes9.dex"
+cp "$BUILD/dex/classes.dex" "$STAGE/classes${NEXT_DEX}.dex"
 
-echo "== dex asli iCSee (classes.dex..classes8.dex) =="
+echo "== dex asli iCSee =="
 cp "$ICSEE/dex_extract/"classes*.dex "$STAGE/"
 
 echo "== aapt2 link manifest+assets =="
@@ -66,6 +69,7 @@ if [ ! -f "$KS" ]; then
     -dname "CN=PTZ Sample" >/dev/null 2>&1
 fi
 ZA=$(ls /data/data/com.termux/files/home/android-sdk/build-tools/*/zipalign 2>/dev/null | sort -V | tail -1 || true)
+[ -n "$ZA" ] || ZA=$(command -v zipalign || true)
 if [ -n "$ZA" ]; then
   # best-effort saja: extractNativeLibs=true, jadi .so tidak wajib page-aligned di APK
   "$ZA" -f 4 "$BUILD/base.apk" "$BUILD/aligned.apk" && mv "$BUILD/aligned.apk" "$BUILD/base.apk" || echo "zipalign dilewati"

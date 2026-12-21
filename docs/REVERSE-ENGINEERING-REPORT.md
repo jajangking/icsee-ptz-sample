@@ -388,3 +388,35 @@ Menunggu build/install selesai lalu user login manual sekali di v6
 Sampel memenuhi tujuan: login akun XM (tersimpan), terima gambar,
 gerakkan PTZ, snapshot JPG, record MP4 — semua dari `com.lib.FunSDK`
 di atas dex+`libFunSDK.so` asli iCSee.
+
+**v8 — live GL asli BERHASIL (device TECNO LJ8k, iCSee 7.9.5_G, 2026-12-22)**:
+Polling snapshot v7 diganti live streaming native. Diagnosis dilakukan
+dengan membandingkan log native sampel vs app asli (`CSee/log/log.txt`
+keduanya) + disassembly `libFunSDK.so` (`CYUVDrawer::render/DeliverFrame`,
+`RenderOpenGles20::SetupTextures/UpdateTextures/Render`) + probe runtime
+refleksi field `GLSurfaceView20` dan `glReadPixels`:
+- Framebuffer GL berisi gambar yang benar (probe piksel tengah ≈ abu
+  kamera, `glErr=0`), `onDrawFrame` naik +12/detik mengikuti
+  `DeliverFrame` → `ReDraw()` — decode, drawer, tekstur, shader semua jalan.
+- Yang hilang berlapis-lapis: (1) `SetIntAttr(10015,1)` tepat sesudah
+  `MediaRealPlayEx` (log asli `View visual[bDrawView:1]`; tanpa ini
+  decoder tidak menyerahkan frame ke drawer), (2) jangan pakai
+  `RENDERMODE_CONTINUOUSLY` (view asli `WHEN_DIRTY`, digambar per
+  `DeliverFrame`), (3) jangan `MediaSetPlayView`/`10020` di jalur live
+  normal (itu pola preload `b7.b.x2`), (4) **penyebab terakhir:
+  `surfaceView.setZOrderOnTop(true)`** — window tema opaque sampel
+  menutupi surface GL; framebuffer benar tapi tidak terkomposit ke layar.
+- Urutan final meniru log asli: `MediaRealPlayEx` →
+  `SetIntAttr(10015,1)` → `SetIntAttr(10012,100)` → `MediaSetFluency(3)`;
+  play dimulai setelah `surfaceChanged` (ukuran terpasang).
+  Live utama 1920×1080 dan sub-stream SD keduanya tampil.
+- `CloudConfig` kini diturunkan runtime mengikuti `g3.f` 7.9.5:
+  asset `assets/banner_res/ic_banner_main.png` (teks Base64) dibaca
+  `g3.f.u1`, didekripsi `FunSDK.hello(pkg, vc, "", payload)` →
+  JSON `cnAndroid.appKey/appSecret`; sampel memakai pasangan
+  `com.xm.csee`/`79531` sesuai build asal asset+.so. Fallback
+  `CloudConfig.java` tetap didukung.
+- `build.sh`: nomor DEX sampel kini dinamis runtut setelah DEX asli
+  (7.9.5 hanya 7 DEX; `classes9` dengan celah `classes8` membuat
+  `ClassNotFoundException` untuk `sample.ptzsample.App`), compile
+  `--release 17`, asset `banner_res` ikut dibundel.

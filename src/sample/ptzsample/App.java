@@ -101,13 +101,16 @@ public class App extends Application {
             ilog("FunSDK version=" + FunSDK.GetVersionInfo());
             ilog("SysInitNet ret=" + FunSDK.SysInitNet("", 0));
 
-            // MyApplication.u(): XMCloundPlatformInit(f.z, f.A, f.B, f.C)
-            // o3.f z/A/B/C membaca D(0..3) dari Base64 string di o3.f.D()
-            // ("xmeye;<appKey>;<appSecret>;2"). Nilai lokal ada di
-            // CloudConfig.java (gitignored, lihat .example).
+            // MyApplication.u(): XMCloundPlatformInit(f.A, f.B, f.C, f.D)
+            // iCSee 7.9.5: g3.f B/C membaca appKey/appSecret dari JSON hasil
+            // FunSDK.hello(pkg, versionCode, "", payload) atas asset
+            // banner_res/ic_banner_main.png (g3.f.t/u1/K/E), A="xmeye", D=2.
+            // hello() di-key oleh (package, versionCode) build asal asset —
+            // sampel memakai pasangan iCSee 7.9.5_G (com.xm.csee/79531) yang
+            // asset + .so-nya dibundel build.sh. Fallback: CloudConfig.java.
+            String[] cloud = resolveCloudConfig();
             ilog("XMCloundPlatformInit ret=" + FunSDK.XMCloundPlatformInit(
-                    CloudConfig.UUID, CloudConfig.APP_KEY,
-                    CloudConfig.APP_SECRET, CloudConfig.MOVE_CARD));
+                    "xmeye", cloud[0], cloud[1], 2));
             FunSDK.MyInitNetSDK();
 
             // AreaCodeUtils.initLanguage(CountryItem): SysInitBasicInfo + SysSetLoginCountryCode.
@@ -157,5 +160,55 @@ public class App extends Application {
             ilog("FunSDK init gagal: " + th);
             Log.e(TAG, "FunSDK init gagal", th);
         }
+    }
+
+    // Tiruan g3.f.u1(): baca asset teks UTF-8, gabung baris tanpa newline, trim.
+    private String readAssetText(String path) {
+        try {
+            java.io.BufferedReader r = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(getAssets().open(path),
+                            java.nio.charset.StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+            r.close();
+            return sb.toString().trim();
+        } catch (Throwable th) {
+            ilog("readAssetText(" + path + ") gagal: " + th);
+            return null;
+        }
+    }
+
+    // Tiruan g3.f.t()+K()+E(): hello() -> JSON {cnAndroid:{appKey,appSecret}}.
+    // Nilai secret TIDAK pernah di-log (hanya panjang + sumber kebenaran).
+    private String[] resolveCloudConfig() {
+        String payload = readAssetText("banner_res/ic_banner_main.png");
+        if (payload != null && payload.length() > 0) {
+            String[][] keys = {
+                    {"com.xm.csee", "79531"},        // paket+vc iCSee 7.9.5_G asal asset/.so
+                    {getPackageName(), "1"},          // fallback paket sampel sendiri
+            };
+            for (String[] k : keys) {
+                try {
+                    String json = FunSDK.hello(k[0], k[1], "", payload);
+                    if (json == null || json.length() == 0) {
+                        ilog("hello(" + k[0] + ") kosong");
+                        continue;
+                    }
+                    JSONObject cn = new JSONObject(json).optJSONObject("cnAndroid");
+                    String appKey = cn != null ? cn.optString("appKey", "") : "";
+                    String appSecret = cn != null ? cn.optString("appSecret", "") : "";
+                    ilog("hello(" + k[0] + "," + k[1] + ") ok appKeyLen=" + appKey.length()
+                            + " appSecretLen=" + appSecret.length());
+                    if (appKey.length() > 0 && appSecret.length() > 0) {
+                        return new String[]{appKey, appSecret};
+                    }
+                } catch (Throwable th) {
+                    ilog("hello(" + k[0] + ") gagal: " + th);
+                }
+            }
+        }
+        ilog("resolveCloudConfig fallback ke CloudConfig.java");
+        return new String[]{CloudConfig.APP_KEY, CloudConfig.APP_SECRET};
     }
 }
