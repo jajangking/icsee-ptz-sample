@@ -2,9 +2,12 @@ package sample.ptzsample;
 
 import android.app.Activity;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.opengl.GLES20;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -32,10 +35,20 @@ import com.video.opengl.GLSurfaceView20;
 import java.io.File;
 import java.io.FileWriter;
 import java.io.IOException;
+import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import org.tensorflow.lite.Interpreter;
 
 /**
  * Sampel minimal iCSee/FunSDK: login akun XM, terima gambar (live view),
@@ -90,6 +103,49 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private int playerHandle = -1;
     private boolean surfaceReady = false;
     private boolean surfaceSized = false;
+
+    // --- AI deteksi di sisi HP (tambahan di atas deteksi bawaan kamera) ---
+    // Frame diambil berkala via MediaSnapImage, dianalisis di background:
+    // model orang COCO (TFLite) + deteksi gerak frame-diff untuk bayi yang
+    // merangkak/berguling dan sering kelewat dari detektor bawaan kamera.
+    private boolean aiEnabled = true;
+    private boolean grabInFlight = false;
+    private long lastFrameMs = 0;
+    // Watchdog stream: bila tidak ada frame (msg 5508) >12 dtk padahal
+    // playing, stop + play ulang. Channel kamera bisa macet setelah
+    // sesi sebelumnya mati paksa (claim sukses tapi media tak mengalir,
+    // tombol Play lalu terdebounce selamanya tanpa watchdog ini).
+    private final Runnable streamWatchdog = new Runnable() {
+        @Override public void run() {
+            if (playRequested && playerHandle >= 0
+                    && System.currentTimeMillis() - lastFrameMs > 12000) {
+                log("watchdog: tidak ada frame >12s, restart play");
+                stopPlayer();
+                startPlay();
+            }
+            if (playRequested) mainHandler.postDelayed(this, 3000);
+        }
+    };
+    private long lastPtzStartMs = 0;
+    private final ExecutorService aiExec = Executors.newSingleThreadExecutor();
+    private volatile Interpreter aiInterp = null;
+    private volatile boolean aiInterpFailed = false;
+    private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
+    private Button aiToggleBtn;
+    private Button zoneBtn;
+    // Tracking: kotak deteksi (orang > gerak) dipakai menggerakkan PTZ
+    // mengikuti bayi. Denyut pendek per frame deteksi, stop otomatis.
+    private boolean followEnabled = false;
+    private int followType = -1;
+    private Button followBtn;
+    private final Runnable followStop = new Runnable() {
+        @Override public void run() {
+            if (followType >= 0) {
+                ptz(followType, 1, 2);
+                followType = -1;
+            }
+        }
+    };
     private boolean playRequested = false;
     private boolean recording = false;
     private boolean devListRequested = false;
@@ -233,7 +289,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         playBtn.setLayoutParams(playParams);
         root.addView(playBtn);
 
-        surfaceView = new GLSurfaceView20(this);
+        surfaceView = new AiOverlayView();
         surfaceView.getHolder().addCallback(this);
         // Framebuffer GL terbukti berisi gambar (probe glReadPixels), tapi
         // di layar hitam: surface tertutup window background/z-order.
@@ -310,6 +366,60 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         row.addView(snapBtn);
         row.addView(recordBtn);
         addSpaced(body, row, 8);
+
+        LinearLayout aiRow = new LinearLayout(this);
+        aiToggleBtn = prettyButton("Deteksi AI: ON", C_BTN_SECONDARY, 13, 44);
+        aiToggleBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                aiEnabled = !aiEnabled;
+                aiToggleBtn.setText(aiEnabled ? "Deteksi AI: ON" : "Deteksi AI: OFF");
+                if (!aiEnabled) {
+                    mainHandler.removeCallbacks(aiGrab);
+                    grabInFlight = false;
+                    if (surfaceView instanceof AiOverlayView) {
+                        ((AiOverlayView) surfaceView).personBoxes = new float[0][];
+                        ((AiOverlayView) surfaceView).motionBoxes = new float[0][];
+                    }
+                } else if (playRequested && playerHandle >= 0) {
+                    mainHandler.removeCallbacks(aiGrab);
+                    mainHandler.post(aiGrab);
+                }
+            }
+        });
+        aiToggleBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(44), 1));
+        zoneBtn = prettyButton("Atur Zona Deteksi", C_BTN_SECONDARY, 13, 44);
+        zoneBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (surfaceView instanceof AiOverlayView) {
+                    AiOverlayView ov = (AiOverlayView) surfaceView;
+                    ov.zoneEdit = !ov.zoneEdit;
+                    updateZoneBtnText();
+                    ov.ReDraw();
+                }
+            }
+        });
+        LinearLayout.LayoutParams zoneParams = new LinearLayout.LayoutParams(0, dp(44), 1);
+        zoneParams.leftMargin = dp(8);
+        zoneBtn.setLayoutParams(zoneParams);
+        aiRow.addView(aiToggleBtn);
+        aiRow.addView(zoneBtn);
+        addSpaced(body, aiRow, 8);
+
+        followBtn = prettyButton("Ikuti Bayi: OFF", C_BTN_SECONDARY, 13, 44);
+        followBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                followEnabled = !followEnabled;
+                followBtn.setText(followEnabled ? "Ikuti Bayi: ON" : "Ikuti Bayi: OFF");
+                if (!followEnabled) {
+                    mainHandler.removeCallbacks(followStop);
+                    if (followType >= 0) {
+                        ptz(followType, 1, 2);
+                        followType = -1;
+                    }
+                }
+            }
+        });
+        addSpaced(body, followBtn, 8);
 
         // Log debug di balik toggle agar tampilan utama bersih; isi log
         // tetap ditulis ke TextView + file sample.log seperti sebelumnya.
@@ -507,6 +617,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // (attr hanya dipasang MonitorActivity.aa saat layout single-window
             // berubah). Fluency dipasang handler 5517 asli (MediaSetFluency 3):
             log("MediaSetFluency(3) ret=" + FunSDK.MediaSetFluency(ph, 3, 0));
+            lastFrameMs = System.currentTimeMillis();
+            mainHandler.removeCallbacks(streamWatchdog);
+            mainHandler.postDelayed(streamWatchdog, 3000);
+            mainHandler.removeCallbacks(aiGrab);
+            mainHandler.post(aiGrab);
         }
     }
 
@@ -558,15 +673,406 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (startStop == 0) { // 0 = mulai (lihat ptzRow)
             lastPtzType = controlType;
             lastPtzSpeed = Math.max(1, speed);
+            lastPtzStartMs = System.currentTimeMillis();
         }
         int r = FunSDK.DevPTZControl(hUser, dev, 0, controlType, startStop, Math.max(1, speed), 0);
         log("DevPTZControl type=" + controlType + " startStop=" + startStop + " speed=" + speed + " ret=" + r);
+    }
+
+    // ---------------------------------------------------------- AI di HP
+
+    // View GL dengan overlay gambar langsung di surface yang sama:
+    // kotak orang (hijau), kotak gerak (oranye), masking luar zona
+    // (gelap transparan) + border zona (biru). Digambar sesudah
+    // DrawNative bawaan GLSurfaceView20 di onDrawFrame yang sama.
+    class AiOverlayView extends GLSurfaceView20 {
+        volatile float[][] personBoxes = new float[0][];
+        volatile float[][] motionBoxes = new float[0][];
+        volatile float[] zone = null; // [x1,y1,x2,y2] ternormalisasi
+        volatile boolean zoneEdit = false;
+        private int program = 0;
+        private int attribPos = -1;
+        private int uniformColor = -1;
+        private float ziX0, ziY0;
+
+        AiOverlayView() { super(MainActivity.this); }
+
+        @Override public void onSurfaceCreated(javax.microedition.khronos.opengles.GL10 gl,
+                javax.microedition.khronos.egl.EGLConfig config) {
+            super.onSurfaceCreated(gl, config);
+            program = buildProgram();
+        }
+
+        private int buildProgram() {
+            int vs = compile(GLES20.GL_VERTEX_SHADER,
+                    "attribute vec4 aPos; void main(){ gl_Position = aPos; }");
+            int fs = compile(GLES20.GL_FRAGMENT_SHADER,
+                    "precision mediump float; uniform vec4 uColor;"
+                    + " void main(){ gl_FragColor = uColor; }");
+            if (vs == 0 || fs == 0) return 0;
+            int p = GLES20.glCreateProgram();
+            GLES20.glAttachShader(p, vs);
+            GLES20.glAttachShader(p, fs);
+            GLES20.glBindAttribLocation(p, 0, "aPos");
+            GLES20.glLinkProgram(p);
+            int[] ok = new int[1];
+            GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0);
+            GLES20.glDeleteShader(vs);
+            GLES20.glDeleteShader(fs);
+            if (ok[0] == 0) {
+                Log.i(TAG, "AI overlay: program gagal link");
+                GLES20.glDeleteProgram(p);
+                return 0;
+            }
+            attribPos = 0;
+            uniformColor = GLES20.glGetUniformLocation(p, "uColor");
+            return p;
+        }
+
+        private int compile(int type, String src) {
+            int s = GLES20.glCreateShader(type);
+            GLES20.glShaderSource(s, src);
+            GLES20.glCompileShader(s);
+            int[] ok = new int[1];
+            GLES20.glGetShaderiv(s, GLES20.GL_COMPILE_STATUS, ok, 0);
+            if (ok[0] == 0) {
+                Log.i(TAG, "AI overlay: shader gagal: " + GLES20.glGetShaderInfoLog(s));
+                GLES20.glDeleteShader(s);
+                return 0;
+            }
+            return s;
+        }
+
+        @Override public void onDrawFrame(javax.microedition.khronos.opengles.GL10 gl) {
+            super.onDrawFrame(gl);
+            if (program == 0) program = buildProgram();
+            if (program == 0) return;
+            float[] z = zone;
+            if (z != null) drawZoneMask(z);
+            drawBoxes(personBoxes, 0.25f, 1.0f, 0.45f, 1.0f);
+            drawBoxes(motionBoxes, 1.0f, 0.6f, 0.15f, 1.0f);
+            if (z != null) drawBoxes(new float[][]{z}, 0.3f, 0.6f, 1.0f, 1.0f);
+        }
+
+        private float gx(float nx) { return nx * 2f - 1f; }
+        private float gy(float ny) { return 1f - ny * 2f; }
+
+        private void drawZoneMask(float[] z) {
+            // Gelapkan area DI LUAR zona (masking privasi/isolasi area bayi).
+            float[][] quads = {
+                {0f, 0f, 1f, z[1]},
+                {0f, z[3], 1f, 1f},
+                {0f, z[1], z[0], z[3]},
+                {z[2], z[1], 1f, z[3]},
+            };
+            ArrayList<Float> v = new ArrayList<Float>();
+            for (float[] q : quads) {
+                if (q[2] - q[0] < 0.001f || q[3] - q[1] < 0.001f) continue;
+                float ax = gx(q[0]), ay = gy(q[1]), bx = gx(q[2]), by = gy(q[3]);
+                // dua segitiga: (ax,ay)(bx,ay)(ax,by) + (bx,ay)(bx,by)(ax,by)
+                addVert(v, ax, ay); addVert(v, bx, ay); addVert(v, ax, by);
+                addVert(v, bx, ay); addVert(v, bx, by); addVert(v, ax, by);
+            }
+            if (!v.isEmpty()) {
+                GLES20.glEnable(GLES20.GL_BLEND);
+                GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+                drawVerts(v, 0f, 0f, 0f, 0.55f, GLES20.GL_TRIANGLES);
+                GLES20.glDisable(GLES20.GL_BLEND);
+            }
+        }
+
+        private void addVert(ArrayList<Float> v, float x, float y) {
+            v.add(x); v.add(y);
+        }
+
+        private void drawBoxes(float[][] boxes, float r, float g, float b, float a) {
+            if (boxes == null || boxes.length == 0) return;
+            ArrayList<Float> v = new ArrayList<Float>();
+            for (float[] box : boxes) {
+                if (box == null || box.length < 4) continue;
+                float x1 = gx(box[0]), y1 = gy(box[1]), x2 = gx(box[2]), y2 = gy(box[3]);
+                addVert(v, x1, y1); addVert(v, x2, y1);
+                addVert(v, x2, y1); addVert(v, x2, y2);
+                addVert(v, x2, y2); addVert(v, x1, y2);
+                addVert(v, x1, y2); addVert(v, x1, y1);
+            }
+            if (!v.isEmpty()) drawVerts(v, r, g, b, a, GLES20.GL_LINES);
+        }
+
+        private void drawVerts(ArrayList<Float> verts, float r, float g, float b, float a, int mode) {
+            float[] arr = new float[verts.size()];
+            for (int i = 0; i < arr.length; i++) arr[i] = verts.get(i);
+            ByteBuffer bb = ByteBuffer.allocateDirect(arr.length * 4);
+            bb.order(ByteOrder.nativeOrder());
+            FloatBuffer fb = bb.asFloatBuffer();
+            fb.put(arr);
+            fb.position(0);
+            GLES20.glUseProgram(program);
+            GLES20.glUniform4f(uniformColor, r, g, b, a);
+            GLES20.glVertexAttribPointer(attribPos, 2, GLES20.GL_FLOAT, false, 0, fb);
+            GLES20.glEnableVertexAttribArray(attribPos);
+            GLES20.glLineWidth(3f);
+            GLES20.glDrawArrays(mode, 0, arr.length / 2);
+            GLES20.glDisableVertexAttribArray(attribPos);
+            GLES20.glUseProgram(0);
+        }
+
+        // Mode atur zona: dispatchTouchEvent dipotong sebelum listener
+        // gesture zoom bawaan GLSurfaceView20 mengonsumsi event.
+        @Override public boolean dispatchTouchEvent(MotionEvent e) {
+            if (zoneEdit) {
+                float nx = getWidth() > 0 ? e.getX() / getWidth() : 0f;
+                float ny = getHeight() > 0 ? e.getY() / getHeight() : 0f;
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    ziX0 = nx; ziY0 = ny;
+                    zone = new float[]{nx, ny, nx, ny};
+                } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    zone = normRect(ziX0, ziY0, nx, ny);
+                } else if (e.getAction() == MotionEvent.ACTION_UP
+                        || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                    float[] z = normRect(ziX0, ziY0, nx, ny);
+                    zone = (z[2] - z[0] > 0.03f && z[3] - z[1] > 0.03f) ? z : null;
+                    zoneEdit = false;
+                    updateZoneBtnText();
+                    ReDraw();
+                }
+                return true;
+            }
+            return super.dispatchTouchEvent(e);
+        }
+
+        private float[] normRect(float x0, float y0, float x1, float y1) {
+            return new float[]{Math.min(x0, x1), Math.min(y0, y1),
+                    Math.max(x0, x1), Math.max(y0, y1)};
+        }
+    }
+
+    private void updateZoneBtnText() {
+        if (zoneBtn == null) return;
+        AiOverlayView ov = (AiOverlayView) surfaceView;
+        if (ov.zoneEdit) zoneBtn.setText("Gambar kotak di video…");
+        else if (ov.zone != null) zoneBtn.setText("Atur Ulang Zona Deteksi");
+        else zoneBtn.setText("Atur Zona Deteksi");
+    }
+
+    private boolean insideZone(float cx, float cy) {
+        if (!(surfaceView instanceof AiOverlayView)) return true;
+        float[] z = ((AiOverlayView) surfaceView).zone;
+        if (z == null) return true;
+        return cx >= z[0] && cx <= z[2] && cy >= z[1] && cy <= z[3];
+    }
+
+    // Ambil frame berkala untuk AI (snapshot JPG dari player yang sama).
+    private final Runnable aiGrab = new Runnable() {
+        @Override public void run() {
+            if (!aiEnabled || !playRequested || playerHandle < 0) return;
+            if (!grabInFlight) {
+                grabInFlight = true;
+                File tmp = new File(outDir, "ai_tmp.jpg");
+                int r = FunSDK.MediaSnapImage(playerHandle, tmp.getAbsolutePath(), 0);
+                if (r < 0) grabInFlight = false;
+            }
+            mainHandler.postDelayed(this, 700);
+        }
+    };
+
+    private Interpreter ensureInterp() {
+        if (aiInterp != null || aiInterpFailed) return aiInterp;
+        synchronized (this) {
+            if (aiInterp != null || aiInterpFailed) return aiInterp;
+            try {
+                InputStream in = getAssets().open("models/detect.tflite");
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                in.close();
+                byte[] bytes = bos.toByteArray();
+                ByteBuffer model = ByteBuffer.allocateDirect(bytes.length);
+                model.put(bytes);
+                model.position(0);
+                aiInterp = new Interpreter(model, new Interpreter.Options().setNumThreads(2));
+                log("AI: model deteksi orang dimuat (" + bytes.length + " byte)");
+            } catch (Throwable th) {
+                aiInterpFailed = true;
+                log("AI: gagal memuat model (" + th + "), lanjut deteksi gerak saja");
+            }
+            return aiInterp;
+        }
+    }
+
+    // Dipanggil dari thread background untuk setiap frame snapshot AI.
+    private void processAiFrame(String path) {
+        Bitmap bmp = null;
+        try {
+            bmp = BitmapFactory.decodeFile(path);
+            if (bmp == null) return;
+            ArrayList<float[]> persons = runPersonModel(bmp);
+            if (surfaceView instanceof AiOverlayView) {
+                ((AiOverlayView) surfaceView).personBoxes =
+                        persons.toArray(new float[0][]);
+            }
+            runMotionDiff(bmp);
+            if (followEnabled) aiFollowTick();
+        } catch (Throwable th) {
+            log("AI process error: " + th);
+        } finally {
+            if (bmp != null) bmp.recycle();
+        }
+    }
+
+    private ArrayList<float[]> runPersonModel(Bitmap bmp) {
+        ArrayList<float[]> out = new ArrayList<float[]>();
+        Interpreter interp = ensureInterp();
+        if (interp == null) return out;
+        try {
+            Bitmap scaled = Bitmap.createScaledBitmap(bmp, 300, 300, true);
+            int[] px = new int[300 * 300];
+            scaled.getPixels(px, 0, 300, 0, 0, 300, 300);
+            if (scaled != bmp) scaled.recycle();
+            ByteBuffer input = ByteBuffer.allocateDirect(300 * 300 * 3);
+            input.order(ByteOrder.nativeOrder());
+            for (int p : px) {
+                input.put((byte) ((p >> 16) & 0xFF));
+                input.put((byte) ((p >> 8) & 0xFF));
+                input.put((byte) (p & 0xFF));
+            }
+            input.position(0);
+            float[][][] boxes = new float[1][10][4];
+            float[][] classes = new float[1][10];
+            float[][] scores = new float[1][10];
+            float[][] num = new float[1][1];
+            Map<Integer, Object> outputs = new HashMap<Integer, Object>();
+            outputs.put(0, boxes);
+            outputs.put(1, classes);
+            outputs.put(2, scores);
+            outputs.put(3, num);
+            synchronized (interp) {
+                interp.runForMultipleInputsOutputs(new Object[]{input}, outputs);
+            }
+            int count = (int) num[0][0];
+            for (int i = 0; i < count && i < 10; i++) {
+                if ((int) classes[0][i] != 1 || scores[0][i] < 0.45f) continue; // 1 = person (COCO)
+                float top = boxes[0][i][0], left = boxes[0][i][1];
+                float bottom = boxes[0][i][2], right = boxes[0][i][3];
+                float cx = (left + right) / 2f, cy = (top + bottom) / 2f;
+                if (!insideZone(cx, cy)) continue;
+                out.add(new float[]{left, top, right, bottom});
+            }
+        } catch (Throwable th) {
+            log("AI person model error: " + th);
+        }
+        return out;
+    }
+
+    // Deteksi gerak frame-diff: menangkap bayi merangkak/berguling yang
+    // sering kelewat dari detektor orang bawaan kamera.
+    private void runMotionDiff(Bitmap bmp) {
+        final int MW = 160, MH = 90;
+        Bitmap small = Bitmap.createScaledBitmap(bmp, MW, MH, true);
+        int[] px = new int[MW * MH];
+        small.getPixels(px, 0, MW, 0, 0, MW, MH);
+        if (small != bmp) small.recycle();
+        float[] gray = new float[MW * MH];
+        for (int i = 0; i < px.length; i++) {
+            int p = px[i];
+            gray[i] = 0.299f * ((p >> 16) & 0xFF) + 0.587f * ((p >> 8) & 0xFF) + 0.114f * (p & 0xFF);
+        }
+        ArrayList<float[]> boxes = new ArrayList<float[]>();
+        boolean ptzMoving = System.currentTimeMillis() - lastPtzStartMs < 2000
+                || (playRequested && playerHandle >= 0 && System.currentTimeMillis() - lastPtzStartMs < 2000);
+        if (prevGray == null || ptzMoving || prevGray.length != gray.length) {
+            prevGray = gray;
+            if (surfaceView instanceof AiOverlayView) {
+                ((AiOverlayView) surfaceView).motionBoxes = new float[0][];
+            }
+            return;
+        }
+        // Grid 16x9 sel: tandai sel yang berubah banyak.
+        int cellsX = 16, cellsY = 9, cw = MW / cellsX, ch = MH / cellsY;
+        int marked = 0, minCx = cellsX, maxCx = -1, minCy = cellsY, maxCy = -1;
+        for (int cyi = 0; cyi < cellsY; cyi++) {
+            for (int cxi = 0; cxi < cellsX; cxi++) {
+                float sum = 0;
+                for (int y = cyi * ch; y < (cyi + 1) * ch; y++) {
+                    for (int x = cxi * cw; x < (cxi + 1) * cw; x++) {
+                        sum += Math.abs(gray[y * MW + x] - prevGray[y * MW + x]);
+                    }
+                }
+                float mean = sum / (cw * ch);
+                if (mean > 14f) {
+                    marked++;
+                    if (cxi < minCx) minCx = cxi;
+                    if (cxi > maxCx) maxCx = cxi;
+                    if (cyi < minCy) minCy = cyi;
+                    if (cyi > maxCy) maxCy = cyi;
+                }
+            }
+        }
+        prevGray = gray;
+        if (marked >= 2 && marked <= cellsX * cellsY * 2 / 5) {
+            float x1 = (float) minCx / cellsX, x2 = (float) (maxCx + 1) / cellsX;
+            float y1 = (float) minCy / cellsY, y2 = (float) (maxCy + 1) / cellsY;
+            if (insideZone((x1 + x2) / 2f, (y1 + y2) / 2f)) {
+                boxes.add(new float[]{x1, y1, x2, y2});
+            }
+        }
+        if (surfaceView instanceof AiOverlayView) {
+            ((AiOverlayView) surfaceView).motionBoxes = boxes.toArray(new float[0][]);
+        }
+    }
+
+    private static float[] largestBox(float[][] boxes) {
+        float[] best = null;
+        float bestArea = -1;
+        if (boxes != null) {
+            for (float[] b : boxes) {
+                float a = (b[2] - b[0]) * (b[3] - b[1]);
+                if (a > bestArea) { bestArea = a; best = b; }
+            }
+        }
+        return best;
+    }
+
+    // Satu langkah tracking per frame deteksi: target kotak terbesar
+    // (orang diutamakan, lalu gerak). Di luar deadzone -> denyut PTZ
+    // pendek ke arah target (pemetaan sama seperti tombol: pan ditukar
+    // karena kamera terpasang terbalik), stop terjadwal otomatis.
+    private void aiFollowTick() {
+        if (!(surfaceView instanceof AiOverlayView)) return;
+        AiOverlayView ov = (AiOverlayView) surfaceView;
+        float[] t = largestBox(ov.personBoxes);
+        if (t == null) t = largestBox(ov.motionBoxes);
+        if (t == null) return;
+        float cx = (t[0] + t[2]) / 2f, cy = (t[1] + t[3]) / 2f;
+        float dx = cx - 0.5f, dy = cy - 0.5f;
+        final int type;
+        float off;
+        if (Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) > 0.14f) {
+            type = dx > 0 ? PAN_LEFT : PAN_RIGHT;
+            off = Math.abs(dx);
+        } else if (Math.abs(dy) > 0.14f) {
+            type = dy > 0 ? TILT_DOWN : TILT_UP;
+            off = Math.abs(dy);
+        } else {
+            return;
+        }
+        final long dur = Math.max(250, Math.min(700, (long) (250 + off * 1200)));
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                mainHandler.removeCallbacks(followStop);
+                ptz(type, 0, 2);
+                followType = type;
+                mainHandler.postDelayed(followStop, dur);
+            }
+        });
     }
 
     // ------------------------------------------------------------------ SDK callback
 
     @Override
     public int OnFunSDKResult(Message message, MsgContent mc) {
+        if (message.what == 5508) lastFrameMs = System.currentTimeMillis();
         // Msg statistik frame (5508 dst) datang tiap detik — throttle
         // supaya log UI tidak churn dan mengganggu surface video.
         if (message.what == 5508 || message.what == 5516 || message.what == 5517) {
@@ -583,10 +1089,17 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 + " pDataStr=[ " + pStr + " ]");
 
         if (message.what == 5507) {
-            // MediaSnapImage selesai: mc.str = path jpg. Hanya untuk tombol
-            // SNAPSHOT manual — live view tidak lagi memakai jalur ini
-            // (sebelumnya polling snapshot tiap 300 ms ke ImageView).
-            log("MediaSnapImage selesai path=" + (mc != null ? mc.str : null));
+            // MediaSnapImage selesai: mc.str = path jpg. File ai_tmp.jpg
+            // diserahkan ke pipeline deteksi AI di HP; selain itu hanya
+            // snapshot manual tombol.
+            grabInFlight = false;
+            final String path5507 = mc != null ? mc.str : null;
+            log("MediaSnapImage selesai path=" + path5507);
+            if (aiEnabled && path5507 != null && path5507.endsWith("ai_tmp.jpg")) {
+                aiExec.execute(new Runnable() {
+                    @Override public void run() { processAiFrame(path5507); }
+                });
+            }
             return 0;
         }
         if (message.what == MSG_SYS_GET_DEV_INFO_BY_USER) {
@@ -706,6 +1219,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // App asli stop di pause (XMMediaPlayer.u). Restart otomatis terjadi
     // di surfaceChanged bila playRequested.
     private void stopPlayer() {
+        mainHandler.removeCallbacks(streamWatchdog);
+        mainHandler.removeCallbacks(aiGrab);
+        grabInFlight = false;
+        if (surfaceView instanceof AiOverlayView) {
+            ((AiOverlayView) surfaceView).personBoxes = new float[0][];
+            ((AiOverlayView) surfaceView).motionBoxes = new float[0][];
+        }
         try {
             if (playerHandle >= 0) {
                 FunSDK.MediaStop(playerHandle);

@@ -16,3 +16,5 @@ live_snapshot.jpg
 *.apk
 *.dex
 *.so
+# Pengecualian: runtime TFLite untuk deteksi AI di sisi HP (di-vendor)
+!third_party/**/*.so

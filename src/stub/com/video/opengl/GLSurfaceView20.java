@@ -14,4 +14,6 @@ public class GLSurfaceView20 extends GLSurfaceView {
     public void ReDraw() {}
     public void onDrawFrame(javax.microedition.khronos.opengles.GL10 gl) {}
     public void onSurfaceChanged(javax.microedition.khronos.opengles.GL10 gl, int w, int h) {}
+    public void onSurfaceCreated(javax.microedition.khronos.opengles.GL10 gl,
+            javax.microedition.khronos.egl.EGLConfig config) {}
 }
