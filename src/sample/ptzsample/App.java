@@ -91,6 +91,15 @@ public class App extends Application {
             G.SetValue(param.st_1_nSource, "xmshop");
             String country = Locale.getDefault().getCountry();
             if (country == null || country.length() == 0) country = "ID";
+            // Akun dengan token tersimpan terikat region asal loginnya
+            // (di sini ID): locale perangkat container/emulator (US/en)
+            // membuat query cloud ditolak ("Incorrect username/password").
+            try {
+                String savedParams = getSharedPreferences("sample_login", MODE_PRIVATE)
+                        .getString("cur_params", "");
+                if (savedParams != null && savedParams.length() > 0) country = "ID";
+            } catch (Throwable ignored) {
+            }
             if ("zh".equalsIgnoreCase(lang)
                     && ("TW".equalsIgnoreCase(country) || "HK".equalsIgnoreCase(country))) {
                 G.SetValue(param.st_2_language, country.toLowerCase(Locale.US));

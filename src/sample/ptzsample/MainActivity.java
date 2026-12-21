@@ -485,6 +485,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         // D4.c.initAccountLogin memanggil SysInitNet lagi di halaman login.
         log("SysInitNet (login page) ret=" + FunSDK.SysInitNet("", 0));
         tryAutoLogin();
+        // Autoplay dari SN tersimpan: tidak bergantung pada ekstraksi SN
+        // dari pData msg 5000/5093 (di container/emulator pData 5000 kosong
+        // dan 5093 bisa lambat). surfaceChanged akan memulai play.
+        String savedSnNow = prefs.getString("sn", "");
+        if (savedSnNow != null && savedSnNow.length() > 0) {
+            currentDevId = savedSnNow;
+            playRequested = true;
+        }
         log("FunSDK version=" + FunSDK.GetVersionInfo());
         log("Output folder=" + outDir.getAbsolutePath());
     }
@@ -1085,7 +1093,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (prevGray == null || ptzMoving || prevGray.length != gray.length) {
             prevGray = gray;
             if (surfaceView instanceof AiOverlayView) {
-                ((AiOverlayView) surfaceView).motionBoxes = new float[0][];
+                // Saat tracking aktif, pertahankan kotak gerak terakhir
+                // sebagai target fallback — jangan dikosongkan.
+                if (followEnabled && lastMotionBox != null) {
+                    ((AiOverlayView) surfaceView).motionBoxes = new float[][]{lastMotionBox};
+                } else {
+                    ((AiOverlayView) surfaceView).motionBoxes = new float[0][];
+                }
             }
             return;
         }
@@ -1159,10 +1173,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         float dx = cx - 0.5f, dy = cy - 0.5f;
         final int type;
         float off;
-        if (Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) > 0.14f) {
+        if (Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) > 0.10f) {
             type = dx > 0 ? PAN_LEFT : PAN_RIGHT;
             off = Math.abs(dx);
-        } else if (Math.abs(dy) > 0.14f) {
+        } else if (Math.abs(dy) > 0.10f) {
             type = dy > 0 ? TILT_DOWN : TILT_UP;
             off = Math.abs(dy);
         } else {
