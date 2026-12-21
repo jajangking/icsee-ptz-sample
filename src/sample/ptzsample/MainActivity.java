@@ -658,6 +658,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             devEt.setText(sn);
             currentDevId = sn;
             log("DevID terisi dari data device: " + sn + " (koreksi manual di field bila ada >1 kamera)");
+            // Auto-play: login device di dalam RealPlayEx memakan ±6 detik
+            // (terukur di log native), jadi mulai segera setelah SN diketahui
+            // agar gambar langsung muncul tanpa tap Play manual.
+            if (!playRequested && playerHandle < 0) {
+                playRequested = true;
+                if (surfaceSized) startPlay();
+                else log("auto-play: menunggu surfaceChanged");
+            }
         } else {
             log("SN tidak ditemukan otomatis — isi manual field Device SN dari iCSee.");
         }
