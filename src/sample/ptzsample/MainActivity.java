@@ -736,7 +736,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             int p = GLES20.glCreateProgram();
             GLES20.glAttachShader(p, vs);
             GLES20.glAttachShader(p, fs);
-            GLES20.glBindAttribLocation(p, 0, "aPos");
+            // Slot 5: JANGAN pakai 0/1 — itu milik aPosition/aTextureCoord
+            // renderer SDK yang state-nya disiapkan sekali di Setup() dan
+            // tidak pernah dipasang ulang; mengutak-atik slot 0 membuat
+            // frame berikutnya hitam begitu kotak AI pertama digambar.
+            GLES20.glBindAttribLocation(p, 5, "aPos");
             GLES20.glLinkProgram(p);
             int[] ok = new int[1];
             GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0);
@@ -747,7 +751,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 GLES20.glDeleteProgram(p);
                 return 0;
             }
-            attribPos = 0;
+            attribPos = 5;
             uniformColor = GLES20.glGetUniformLocation(p, "uColor");
             return p;
         }
