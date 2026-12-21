@@ -131,6 +131,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile Interpreter aiInterp = null;
     private volatile boolean aiInterpFailed = false;
     private volatile int aiInputSize = 320;
+    private volatile String lastDetections = "";
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
     private Button aiToggleBtn;
     private Button zoneBtn;
@@ -711,6 +712,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // DrawNative bawaan GLSurfaceView20 di onDrawFrame yang sama.
     class AiOverlayView extends GLSurfaceView20 {
         volatile float[][] personBoxes = new float[0][];
+        volatile float[][] tvBoxes = new float[0][];
         volatile float[][] motionBoxes = new float[0][];
         volatile float[] zone = null; // [x1,y1,x2,y2] ternormalisasi
         volatile boolean zoneEdit = false;
@@ -778,6 +780,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             float[] z = zone;
             if (z != null) drawZoneMask(z);
             drawBoxes(personBoxes, 0.25f, 1.0f, 0.45f, 1.0f);
+            drawBoxes(tvBoxes, 0.85f, 0.5f, 1.0f, 1.0f);
             drawBoxes(motionBoxes, 1.0f, 0.6f, 0.15f, 1.0f);
             if (z != null) drawBoxes(new float[][]{z}, 0.3f, 0.6f, 1.0f, 1.0f);
         }
@@ -954,8 +957,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 AiOverlayView ov = surfaceView instanceof AiOverlayView ? (AiOverlayView) surfaceView : null;
                 log("AI TEST: model=" + (aiInterpFailed ? "GAGAL" : aiInterp != null ? "OK" : "-")
                         + " orang=" + (ov != null ? ov.personBoxes.length : -1)
+                        + " tv=" + (ov != null ? ov.tvBoxes.length : -1)
                         + " gerak=" + (ov != null ? ov.motionBoxes.length : -1)
-                        + " zona=" + (ov != null && ov.zone != null ? "ada" : "tidak ada"));
+                        + " zona=" + (ov != null && ov.zone != null ? "ada" : "tidak ada")
+                        + " deteksi=[" + lastDetections + "]");
             }
             if (followEnabled) aiFollowTick();
         } catch (Throwable th) {
@@ -1002,14 +1007,29 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 interp.runForMultipleInputsOutputs(new Object[]{input}, outputs);
             }
             int count = Math.min((int) num[0][0], maxDet);
+            ArrayList<float[]> tvs = new ArrayList<float[]>();
+            StringBuilder allDet = new StringBuilder();
             for (int i = 0; i < count; i++) {
-                // EfficientDet-Lite0: labelmap tanpa prefix latar, person = 0.
-                if ((int) classes[0][i] != 0 || scores[0][i] < 0.45f) continue;
+                if (scores[0][i] >= 0.4f) {
+                    if (allDet.length() > 0) allDet.append(' ');
+                    allDet.append((int) classes[0][i]).append(':')
+                            .append(String.format("%.2f", scores[0][i]));
+                }
+                // EfficientDet-Lite0: labelmap tanpa prefix latar, person = 0, tv = 71.
+                if (scores[0][i] < 0.45f) continue;
                 float top = boxes[0][i][0], left = boxes[0][i][1];
                 float bottom = boxes[0][i][2], right = boxes[0][i][3];
                 float cx = (left + right) / 2f, cy = (top + bottom) / 2f;
                 if (!insideZone(cx, cy)) continue;
-                out.add(new float[]{left, top, right, bottom});
+                if ((int) classes[0][i] == 0) {
+                    out.add(new float[]{left, top, right, bottom});
+                } else if ((int) classes[0][i] == 71) {
+                    tvs.add(new float[]{left, top, right, bottom});
+                }
+            }
+            lastDetections = allDet.toString();
+            if (surfaceView instanceof AiOverlayView) {
+                ((AiOverlayView) surfaceView).tvBoxes = tvs.toArray(new float[0][]);
             }
         } catch (Throwable th) {
             log("AI person model error: " + th);
