@@ -130,6 +130,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private final ExecutorService aiExec = Executors.newSingleThreadExecutor();
     private volatile Interpreter aiInterp = null;
     private volatile boolean aiInterpFailed = false;
+    private volatile int aiInputSize = 320;
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
     private Button aiToggleBtn;
     private Button zoneBtn;
@@ -908,7 +909,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         synchronized (this) {
             if (aiInterp != null || aiInterpFailed) return aiInterp;
             try {
-                InputStream in = getAssets().open("models/detect.tflite");
+                InputStream in = getAssets().open("models/efficientdet_lite0.tflite");
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[65536];
                 int n;
@@ -919,7 +920,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 model.put(bytes);
                 model.position(0);
                 aiInterp = new Interpreter(model, new Interpreter.Options().setNumThreads(2));
-                log("AI: model deteksi orang dimuat (" + bytes.length + " byte)");
+                int[] inShape = aiInterp.getInputTensor(0).shape();
+                aiInputSize = inShape.length > 1 ? inShape[1] : 320;
+                StringBuilder shapes = new StringBuilder();
+                for (int oi = 0; oi < aiInterp.getOutputTensorCount(); oi++) {
+                    shapes.append(" out").append(oi).append("=");
+                    for (int d : aiInterp.getOutputTensor(oi).shape()) shapes.append(d).append("x");
+                }
+                log("AI: model deteksi orang dimuat (" + bytes.length + " byte) input="
+                        + aiInputSize + shapes);
             } catch (Throwable th) {
                 aiInterpFailed = true;
                 log("AI: gagal memuat model (" + th + "), lanjut deteksi gerak saja");
@@ -961,11 +970,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         Interpreter interp = ensureInterp();
         if (interp == null) return out;
         try {
-            Bitmap scaled = Bitmap.createScaledBitmap(bmp, 300, 300, true);
-            int[] px = new int[300 * 300];
-            scaled.getPixels(px, 0, 300, 0, 0, 300, 300);
+            int inSize = aiInputSize;
+            Bitmap scaled = Bitmap.createScaledBitmap(bmp, inSize, inSize, true);
+            int[] px = new int[inSize * inSize];
+            scaled.getPixels(px, 0, inSize, 0, 0, inSize, inSize);
             if (scaled != bmp) scaled.recycle();
-            ByteBuffer input = ByteBuffer.allocateDirect(300 * 300 * 3);
+            ByteBuffer input = ByteBuffer.allocateDirect(inSize * inSize * 3);
             input.order(ByteOrder.nativeOrder());
             for (int p : px) {
                 input.put((byte) ((p >> 16) & 0xFF));
@@ -973,9 +983,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 input.put((byte) (p & 0xFF));
             }
             input.position(0);
-            float[][][] boxes = new float[1][10][4];
-            float[][] classes = new float[1][10];
-            float[][] scores = new float[1][10];
+            int maxDet = 25;
+            try {
+                int[] bs = interp.getOutputTensor(0).shape();
+                if (bs.length > 1) maxDet = bs[1];
+            } catch (Throwable ignored) {
+            }
+            float[][][] boxes = new float[1][maxDet][4];
+            float[][] classes = new float[1][maxDet];
+            float[][] scores = new float[1][maxDet];
             float[][] num = new float[1][1];
             Map<Integer, Object> outputs = new HashMap<Integer, Object>();
             outputs.put(0, boxes);
@@ -985,9 +1001,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             synchronized (interp) {
                 interp.runForMultipleInputsOutputs(new Object[]{input}, outputs);
             }
-            int count = (int) num[0][0];
-            for (int i = 0; i < count && i < 10; i++) {
-                if ((int) classes[0][i] != 1 || scores[0][i] < 0.45f) continue; // 1 = person (COCO)
+            int count = Math.min((int) num[0][0], maxDet);
+            for (int i = 0; i < count; i++) {
+                // EfficientDet-Lite0: labelmap tanpa prefix latar, person = 0.
+                if ((int) classes[0][i] != 0 || scores[0][i] < 0.45f) continue;
                 float top = boxes[0][i][0], left = boxes[0][i][1];
                 float bottom = boxes[0][i][2], right = boxes[0][i][3];
                 float cx = (left + right) / 2f, cy = (top + bottom) / 2f;
