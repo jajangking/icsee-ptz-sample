@@ -15,7 +15,7 @@
 
     <application
         android:name=".App"
-        android:label="PTZ Sampel iCSee"
+        android:label="Kontrol CCTV"
         android:theme="@android:style/Theme.Material.NoActionBar"
         android:largeHeap="true"
         android:extractNativeLibs="true"

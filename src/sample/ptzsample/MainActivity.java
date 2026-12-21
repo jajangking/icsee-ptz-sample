@@ -3,6 +3,8 @@ package sample.ptzsample;
 import android.app.Activity;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -58,6 +60,12 @@ import java.util.regex.Pattern;
  */
 public class MainActivity extends Activity implements IFunSDKResult, SurfaceHolder.Callback {
     private static final String TAG = "PTZSAMPLE";
+
+    // Palet UI
+    private static final int C_BTN_PRIMARY = 0xFF2F6FED;
+    private static final int C_BTN_SECONDARY = 0xFF26303B;
+    private static final int C_BTN_DANGER = 0xFFB3261E;
+    private static final int C_FIELD_BG = 0xFF1B242E;
 
     // SDKCONST.PTZ_ControlType
     private static final int TILT_UP = 0, TILT_DOWN = 1, PAN_LEFT = 2, PAN_RIGHT = 3;
@@ -166,38 +174,63 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(24, 24, 24, 24);
+        root.setPadding(dp(16), dp(16), dp(16), dp(16));
+        root.setBackgroundColor(Color.rgb(15, 20, 26));
+        // Safe area: targetSdk 35+ menggambar edge-to-edge, konten bisa
+        // ketindih status bar / navigation bar. Terapkan padding dari
+        // window insets sistem di atas padding dasar.
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+                @Override public android.view.WindowInsets onApplyWindowInsets(View v, android.view.WindowInsets insets) {
+                    android.graphics.Insets sys = insets.getInsets(android.view.WindowInsets.Type.systemBars());
+                    v.setPadding(sys.left + dp(16), sys.top + dp(12),
+                            sys.right + dp(16), sys.bottom + dp(12));
+                    return insets;
+                }
+            });
+        }
 
         TextView title = new TextView(this);
-        title.setText("iCSee FunSDK — sampel PTZ + gambar");
-        title.setTextSize(18);
+        title.setText("Kontrol CCTV");
+        title.setTextSize(22);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.WHITE);
         root.addView(title);
 
-        userEt = new EditText(this);
-        userEt.setHint("Username/email/nomor XM");
-        root.addView(userEt);
+        TextView subtitle = new TextView(this);
+        subtitle.setText("Live  •  PTZ  •  Snapshot  •  Record");
+        subtitle.setTextSize(12);
+        subtitle.setTextColor(Color.rgb(138, 151, 165));
+        LinearLayout.LayoutParams subParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subParams.bottomMargin = dp(14);
+        subtitle.setLayoutParams(subParams);
+        root.addView(subtitle);
 
-        passEt = new EditText(this);
-        passEt.setHint("Password XM");
+        userEt = prettyField("Username/email/nomor XM");
+        addSpaced(root, userEt, 0);
+
+        passEt = prettyField("Password XM");
         passEt.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        root.addView(passEt);
+        addSpaced(root, passEt, 10);
 
-        Button loginBtn = new Button(this);
-        loginBtn.setText("Login akun XM");
+        Button loginBtn = prettyButton("Login akun XM", C_BTN_SECONDARY, 15, 48);
         loginBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { doLogin(); }
         });
-        root.addView(loginBtn);
+        addSpaced(root, loginBtn, 10);
 
-        devEt = new EditText(this);
-        devEt.setHint("Device SN/ID (otomatis dari login, atau isi manual)");
-        root.addView(devEt);
+        devEt = prettyField("Device SN/ID (otomatis dari login, atau isi manual)");
+        addSpaced(root, devEt, 14);
 
-        Button playBtn = new Button(this);
-        playBtn.setText("Play live");
+        Button playBtn = prettyButton("▶  Play Live", C_BTN_PRIMARY, 16, 50);
         playBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { doPlay(); }
         });
+        LinearLayout.LayoutParams playParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(50));
+        playParams.bottomMargin = dp(12);
+        playBtn.setLayoutParams(playParams);
         root.addView(playBtn);
 
         surfaceView = new GLSurfaceView20(this);
@@ -214,15 +247,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (savedUser.length() > 0) userEt.setText(savedUser);
         String savedSn = prefs.getString("sn", "");
         if (savedSn.length() > 0) devEt.setText(savedSn);
-        LinearLayout.LayoutParams svParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 420);
-        surfaceView.setLayoutParams(svParams);
-        // Kotak video: HANYA GLSurfaceView20 (live streaming native).
-        // Dulu ImageView snapshot-poll ditaruh di atasnya — selain bukan
-        // live stream, view hitam opaque itu menutupi permukaan GL.
+        // Kotak video 16:9 selebar layar: HANYA GLSurfaceView20 (live native).
+        int vidH = getResources().getDisplayMetrics().widthPixels * 9 / 16;
         FrameLayout videoBox = new FrameLayout(this);
-        videoBox.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 420));
+        videoBox.setBackgroundColor(Color.BLACK);
+        LinearLayout.LayoutParams vbParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, vidH);
+        vbParams.bottomMargin = dp(14);
+        videoBox.setLayoutParams(vbParams);
         surfaceView.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         videoBox.addView(surfaceView);
@@ -233,13 +265,23 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         // Pan kiri-kanan DITUKAR: kamera ini terpasang terbalik sehingga
         // perintah device PAN_LEFT terlihat ke kanan (app asli punya toggle
         // "PTZ terbalik" untuk ini) — tombol ◀ mengirim PAN_RIGHT, dst.
-        root.addView(ptzRow(new int[]{TILT_UP}, new String[]{"▲"}, new int[]{2}));
-        root.addView(ptzRow(new int[]{PAN_RIGHT, PAN_LEFT}, new String[]{"◀", "▶"}, new int[]{4, 4}));
-        root.addView(ptzRow(new int[]{TILT_DOWN}, new String[]{"▼"}, new int[]{2}));
-        root.addView(ptzRow(new int[]{ZOOM_OUT, ZOOM_IN}, new String[]{"Zoom −", "Zoom +"}, new int[]{2, 2}));
-        root.addView(ptzRow(new int[]{FOCUS_NEAR, FOCUS_FAR}, new String[]{"Focus −", "Focus +"}, new int[]{2, 2}));
-        Button stopBtn = new Button(this);
-        stopBtn.setText("■ STOP PTZ");
+        // Kontrol di bawah video masuk ScrollView terpisah: video TIDAK ikut
+        // scroll (surface GL di dalam scroll rawan rusak/crash), sisanya
+        // bisa digeser bila layar penuh.
+        ScrollView bodyScroll = new ScrollView(this);
+        bodyScroll.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        bodyScroll.addView(body);
+        root.addView(bodyScroll);
+
+        addSpaced(body, ptzRow(new int[]{TILT_UP}, new String[]{"▲"}, new int[]{2}), 0);
+        addSpaced(body, ptzRow(new int[]{PAN_RIGHT, PAN_LEFT}, new String[]{"◀", "▶"}, new int[]{4, 4}), 8);
+        addSpaced(body, ptzRow(new int[]{TILT_DOWN}, new String[]{"▼"}, new int[]{2}), 8);
+        addSpaced(body, ptzRow(new int[]{ZOOM_OUT, ZOOM_IN}, new String[]{"Zoom −", "Zoom +"}, new int[]{2, 2}), 12);
+        addSpaced(body, ptzRow(new int[]{FOCUS_NEAR, FOCUS_FAR}, new String[]{"Focus −", "Focus +"}, new int[]{2, 2}), 8);
+        Button stopBtn = prettyButton("■ STOP PTZ", C_BTN_DANGER, 15, 48);
         stopBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (lastPtzType >= 0) {
@@ -250,33 +292,50 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 }
             }
         });
-        root.addView(stopBtn);
+        addSpaced(body, stopBtn, 8);
 
         LinearLayout row = new LinearLayout(this);
-        Button snapBtn = new Button(this);
-        snapBtn.setText("Snapshot JPG");
+        Button snapBtn = prettyButton("📷 Snapshot JPG", C_BTN_SECONDARY, 14, 48);
         snapBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { doSnapshot(); }
         });
-        snapBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        recordBtn = new Button(this);
-        recordBtn.setText("Record MP4");
+        snapBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1));
+        recordBtn = prettyButton("⏺ Record MP4", C_BTN_SECONDARY, 14, 48);
         recordBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { toggleRecord(); }
         });
-        recordBtn.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        LinearLayout.LayoutParams recParams = new LinearLayout.LayoutParams(0, dp(48), 1);
+        recParams.leftMargin = dp(8);
+        recordBtn.setLayoutParams(recParams);
         row.addView(snapBtn);
         row.addView(recordBtn);
-        root.addView(row);
+        addSpaced(body, row, 8);
 
+        // Log debug di balik toggle agar tampilan utama bersih; isi log
+        // tetap ditulis ke TextView + file sample.log seperti sebelumnya.
         logTv = new TextView(this);
         logTv.setTextSize(11);
-        logTv.setTextColor(Color.DKGRAY);
-        ScrollView logScroll = new ScrollView(this);
+        logTv.setTextColor(Color.rgb(159, 176, 190));
+        logTv.setPadding(dp(10), dp(10), dp(10), dp(10));
+        logTv.setBackground(roundedBg(Color.rgb(27, 36, 46)));
+        final ScrollView logScroll = new ScrollView(this);
         logScroll.addView(logTv);
-        logScroll.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
-        root.addView(logScroll);
+        logScroll.setVisibility(View.GONE);
+        LinearLayout.LayoutParams logParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(190));
+        logParams.topMargin = dp(8);
+        logScroll.setLayoutParams(logParams);
+        body.addView(logScroll);
+
+        final Button logToggle = prettyButton("▸ Log debug", C_BTN_SECONDARY, 12, 36);
+        logToggle.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean show = logScroll.getVisibility() != View.VISIBLE;
+                logScroll.setVisibility(show ? View.VISIBLE : View.GONE);
+                logToggle.setText(show ? "▾ Log debug" : "▸ Log debug");
+            }
+        });
+        addSpaced(body, logToggle, 10);
 
         // Video TIDAK di dalam ScrollView: surface GLSurfaceView yang ikut
         // scroll/auto-scrollsulit rusak dan native render bisa crash.
@@ -291,14 +350,74 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         log("Output folder=" + outDir.getAbsolutePath());
     }
 
+    // ------------------------------------------------------------ UI helper
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private static int lighten(int c, float f) {
+        int r = (int) (((c >> 16) & 0xFF) * (1 - f) + 255 * f);
+        int g = (int) (((c >> 8) & 0xFF) * (1 - f) + 255 * f);
+        int b = (int) ((c & 0xFF) * (1 - f) + 255 * f);
+        return 0xFF000000 | (r << 16) | (g << 8) | b;
+    }
+
+    private GradientDrawable roundedRect(int color) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(dp(12));
+        d.setColor(color);
+        return d;
+    }
+
+    // Background tombol: warna normal + versi terang saat ditekan.
+    private android.graphics.drawable.Drawable roundedBg(int color) {
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_pressed}, roundedRect(lighten(color, 0.25f)));
+        s.addState(new int[]{}, roundedRect(color));
+        return s;
+    }
+
+    private Button prettyButton(String text, int color, int textSp, int heightDp) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(textSp);
+        b.setTextColor(Color.WHITE);
+        b.setAllCaps(false);
+        b.setMinimumHeight(dp(heightDp));
+        b.setBackground(roundedBg(color));
+        return b;
+    }
+
+    private EditText prettyField(String hint) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setHintTextColor(Color.rgb(122, 135, 148));
+        e.setTextColor(Color.WHITE);
+        e.setSingleLine(true);
+        e.setBackground(roundedBg(C_FIELD_BG));
+        e.setPadding(dp(12), dp(10), dp(12), dp(10));
+        return e;
+    }
+
+    private void addSpaced(LinearLayout parent, View child, int topMarginDp) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (topMarginDp > 0) p.topMargin = dp(topMarginDp);
+        child.setLayoutParams(p);
+        parent.addView(child);
+    }
+
     private LinearLayout ptzRow(final int[] types, String[] labels, final int[] speeds) {
         LinearLayout row = new LinearLayout(this);
         for (int i = 0; i < types.length; i++) {
             final int type = types[i];
             final int speed = speeds[i];
-            Button b = new Button(this);
-            b.setText(labels[i]);
-            b.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            Button b = prettyButton(labels[i], C_BTN_SECONDARY, labels[i].length() <= 2 ? 22 : 14, 56);
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, dp(56), 1);
+            if (i > 0) bp.leftMargin = dp(8);
+            b.setLayoutParams(bp);
             b.setOnTouchListener(new View.OnTouchListener() {
                 @Override public boolean onTouch(View v, MotionEvent e) {
                     // Semantik native (field log bStop; MyDirection asli):
@@ -415,7 +534,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             final File out = new File(outDir, devId() + "_0_" + System.currentTimeMillis() + ".mp4");
             int r = FunSDK.MediaStartRecord(playerHandle, out.getAbsolutePath(), 0);
             recording = (r >= 0);
-            recordBtn.setText(recording ? "Stop record" : "Record MP4");
+            recordBtn.setText(recording ? "⏹ Stop record" : "⏺ Record MP4");
             log("MediaStartRecord ret=" + r + " path=" + out.getAbsolutePath());
             mainHandler.postDelayed(new Runnable() {
                 @Override public void run() {
@@ -425,7 +544,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         } else {
             int r = FunSDK.MediaStopRecord(playerHandle, 0);
             recording = false;
-            recordBtn.setText("Record MP4");
+            recordBtn.setText("⏺ Record MP4");
             log("MediaStopRecord ret=" + r);
         }
     }
