@@ -569,19 +569,29 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
         surfaceReady = false;
         surfaceSized = false;
+        stopPlayer();
     }
 
-    @Override
-    protected void onDestroy() {
-        super.onDestroy();
+    // Stop player agar drawer/tekstur GL tidak basi melewati context loss:
+    // app background -> EGL context mati; saat foreground context baru
+    // dibuat tapi field ukuran tekstur drawer lama tetap menunjuk tekstur
+    // invalid -> glError 0x502 tiap frame -> layar hijau permanen.
+    // App asli stop di pause (XMMediaPlayer.u). Restart otomatis terjadi
+    // di surfaceChanged bila playRequested.
+    private void stopPlayer() {
         try {
             if (playerHandle >= 0) {
                 FunSDK.MediaStop(playerHandle);
                 playerHandle = -1;
             }
-            // dulu SysLogout di sini — dihapus supaya token auto-login awet
         } catch (Throwable ignored) {
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        stopPlayer();
         // Catatan: TIDAK SysLogout di sini — supaya token auto-login awet.
     }
 
@@ -594,6 +604,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     @Override
     protected void onPause() {
         if (lastPtzType >= 0) ptz(lastPtzType, 1, lastPtzSpeed);
+        stopPlayer();
         if (surfaceView != null) surfaceView.onPause();
         super.onPause();
     }
