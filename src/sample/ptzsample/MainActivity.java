@@ -228,19 +228,22 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         videoBox.addView(surfaceView);
         root.addView(videoBox);
 
-        // Baris PTZ: ▲ / ◀ ▶ / ▼ — speed 1 (paling pelan): sekali tap =
-        // langkah kecil. Presenter asli: speed = Y*4 horizontal (Y=0.25 -> 1).
-        root.addView(ptzRow(new int[]{TILT_UP}, new String[]{"▲"}, new int[]{1}));
-        root.addView(ptzRow(new int[]{PAN_LEFT, PAN_RIGHT}, new String[]{"◀", "▶"}, new int[]{1, 1}));
-        root.addView(ptzRow(new int[]{TILT_DOWN}, new String[]{"▼"}, new int[]{1}));
-        root.addView(ptzRow(new int[]{ZOOM_OUT, ZOOM_IN}, new String[]{"Zoom −", "Zoom +"}, new int[]{1, 1}));
-        root.addView(ptzRow(new int[]{FOCUS_NEAR, FOCUS_FAR}, new String[]{"Focus −", "Focus +"}, new int[]{1, 1}));
+        // Baris PTZ: ▲ / ◀ ▶ / ▼ — tahan tombol = bergerak, lepas = berhenti.
+        // Speed meniru presenter asli: pan Y*4, tilt/zoom Y*2 (Y default 1).
+        // Pan kiri-kanan DITUKAR: kamera ini terpasang terbalik sehingga
+        // perintah device PAN_LEFT terlihat ke kanan (app asli punya toggle
+        // "PTZ terbalik" untuk ini) — tombol ◀ mengirim PAN_RIGHT, dst.
+        root.addView(ptzRow(new int[]{TILT_UP}, new String[]{"▲"}, new int[]{2}));
+        root.addView(ptzRow(new int[]{PAN_RIGHT, PAN_LEFT}, new String[]{"◀", "▶"}, new int[]{4, 4}));
+        root.addView(ptzRow(new int[]{TILT_DOWN}, new String[]{"▼"}, new int[]{2}));
+        root.addView(ptzRow(new int[]{ZOOM_OUT, ZOOM_IN}, new String[]{"Zoom −", "Zoom +"}, new int[]{2, 2}));
+        root.addView(ptzRow(new int[]{FOCUS_NEAR, FOCUS_FAR}, new String[]{"Focus −", "Focus +"}, new int[]{2, 2}));
         Button stopBtn = new Button(this);
         stopBtn.setText("■ STOP PTZ");
         stopBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (lastPtzType >= 0) {
-                    ptz(lastPtzType, 0, lastPtzSpeed);
+                    ptz(lastPtzType, 1, lastPtzSpeed);
                     log("STOP PTZ manual type=" + lastPtzType);
                 } else {
                     log("STOP PTZ: belum ada arah terakhir");
@@ -298,13 +301,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             b.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
             b.setOnTouchListener(new View.OnTouchListener() {
                 @Override public boolean onTouch(View v, MotionEvent e) {
+                    // Semantik native (field log bStop; MyDirection asli):
+                    // startStop=0 = MULAI, 1 = STOP. Tahan = mulai, lepas = stop.
                     if (e.getAction() == MotionEvent.ACTION_DOWN) {
-                        ptz(type, 1, speed);
+                        ptz(type, 0, speed);
                         v.setPressed(true);
                         return true;
                     } else if (e.getAction() == MotionEvent.ACTION_UP
                             || e.getAction() == MotionEvent.ACTION_CANCEL) {
-                        ptz(type, 0, speed);
+                        ptz(type, 1, speed);
                         v.setPressed(false);
                         return true;
                     }
@@ -431,7 +436,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             log("PTZ: Device SN kosong.");
             return;
         }
-        if (startStop == 1) {
+        if (startStop == 0) { // 0 = mulai (lihat ptzRow)
             lastPtzType = controlType;
             lastPtzSpeed = Math.max(1, speed);
         }
@@ -588,7 +593,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
 
     @Override
     protected void onPause() {
-        if (lastPtzType >= 0) ptz(lastPtzType, 0, lastPtzSpeed);
+        if (lastPtzType >= 0) ptz(lastPtzType, 1, lastPtzSpeed);
         if (surfaceView != null) surfaceView.onPause();
         super.onPause();
     }
