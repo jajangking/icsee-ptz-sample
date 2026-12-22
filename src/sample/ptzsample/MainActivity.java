@@ -4,10 +4,13 @@ import android.app.Activity;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.opengl.GLES20;
+import android.opengl.GLSurfaceView;
+import android.opengl.GLUtils;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -137,6 +140,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile float[] lastMotionBox = null;
     private volatile long lastMotionMs = 0;
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
+    private volatile long curGrabMs = 0;
+    private float[] prevPersonBox = null;
+    private long prevPersonGrabMs = 0;
     private Button aiToggleBtn;
     private Button zoneBtn;
     // Tracking: kotak deteksi (orang > gerak) dipakai menggerakkan PTZ
@@ -731,6 +737,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         private int program = 0;
         private int attribPos = -1;
         private int uniformColor = -1;
+        private int labelProgram = 0;
+        private final java.util.Map<String, Integer> labelTextures =
+                new java.util.HashMap<String, Integer>();
         private float ziX0, ziY0;
 
         AiOverlayView() { super(MainActivity.this); }
@@ -739,6 +748,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 javax.microedition.khronos.egl.EGLConfig config) {
             super.onSurfaceCreated(gl, config);
             program = buildProgram();
+            labelProgram = 0;
+            labelTextures.clear();
         }
 
         private int buildProgram() {
@@ -795,6 +806,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             drawBoxes(tvBoxes, 0.85f, 0.5f, 1.0f, 1.0f);
             drawBoxes(motionBoxes, 1.0f, 0.6f, 0.15f, 1.0f);
             if (z != null) drawBoxes(new float[][]{z}, 0.3f, 0.6f, 1.0f, 1.0f);
+            drawLabels(personBoxes, "orang");
+            drawLabels(tvBoxes, "TV");
+            drawLabels(motionBoxes, "gerak");
         }
 
         private float gx(float nx) { return nx * 2f - 1f; }
@@ -860,6 +874,111 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             GLES20.glUseProgram(0);
         }
 
+        // Label teks di atas kotak: bitmap teks -> tekstur GL, digambar
+        // sebagai quad bertekstur di permukaan yang sama.
+        private int buildLabelProgram() {
+            int vs = compile(GLES20.GL_VERTEX_SHADER,
+                    "attribute vec4 aPos; attribute vec2 aUv; varying vec2 vUv;"
+                    + " void main(){ gl_Position = aPos; vUv = aUv; }");
+            int fs = compile(GLES20.GL_FRAGMENT_SHADER,
+                    "precision mediump float; uniform sampler2D uTex; varying vec2 vUv;"
+                    + " void main(){ gl_FragColor = texture2D(uTex, vUv); }");
+            if (vs == 0 || fs == 0) return 0;
+            int p = GLES20.glCreateProgram();
+            GLES20.glAttachShader(p, vs);
+            GLES20.glAttachShader(p, fs);
+            GLES20.glBindAttribLocation(p, 6, "aPos");
+            GLES20.glBindAttribLocation(p, 7, "aUv");
+            GLES20.glLinkProgram(p);
+            int[] ok = new int[1];
+            GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, ok, 0);
+            GLES20.glDeleteShader(vs);
+            GLES20.glDeleteShader(fs);
+            if (ok[0] == 0) {
+                GLES20.glDeleteProgram(p);
+                return 0;
+            }
+            return p;
+        }
+
+        private int getLabelTexture(String text) {
+            Integer t = labelTextures.get(text);
+            if (t != null) return t;
+            Bitmap bmp = Bitmap.createBitmap(256, 64, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(bmp);
+            android.graphics.Paint bg = new android.graphics.Paint();
+            bg.setColor(0xCC000000);
+            c.drawRoundRect(0, 0, 256, 64, 14, 14, bg);
+            android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(Color.WHITE);
+            paint.setTextSize(30);
+            paint.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            c.drawText(text, 12, 44, paint);
+            int[] ids = new int[1];
+            GLES20.glGenTextures(1, ids, 0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, ids[0]);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bmp, 0);
+            bmp.recycle();
+            labelTextures.put(text, ids[0]);
+            return ids[0];
+        }
+
+        private void drawLabels(float[][] boxes, String kind) {
+            if (boxes == null || boxes.length == 0) return;
+            if (labelProgram == 0) labelProgram = buildLabelProgram();
+            if (labelProgram == 0) return;
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+            GLES20.glUseProgram(labelProgram);
+            int uniTex = GLES20.glGetUniformLocation(labelProgram, "uTex");
+            GLES20.glUniform1i(uniTex, 0);
+            float labelH = 0.055f; // fraksi tinggi layar (ternormalisasi)
+            for (float[] box : boxes) {
+                if (box == null || box.length < 4) continue;
+                String text = kind;
+                if (box.length > 4) {
+                    text = kind + " " + Math.round(box[4] * 100) + "%";
+                }
+                int tex = getLabelTexture(text);
+                float x1 = gx(box[0]), x2 = gx(box[2]);
+                float yTopBox = gy(box[1]);
+                float y1 = yTopBox + labelH * 2f; // tepat di atas kotak
+                float y2 = yTopBox;
+                if (y1 > 1f) { y1 = 1f; y2 = 1f - labelH * 2f; }
+                float w = labelH * 2f * 4f; // aspek kanvas 256:64
+                float xRight = Math.min(1f, x1 + w);
+                float[] pos = {
+                    x1, y1,  xRight, y1,  x1, y2,
+                    xRight, y1,  xRight, y2,  x1, y2,
+                };
+                float[] uv = {
+                    0f, 1f,  1f, 1f,  0f, 0f,
+                    1f, 1f,  1f, 0f,  0f, 0f,
+                };
+                FloatBuffer pb = ByteBuffer.allocateDirect(pos.length * 4)
+                        .order(ByteOrder.nativeOrder()).asFloatBuffer();
+                pb.put(pos); pb.position(0);
+                FloatBuffer ub = ByteBuffer.allocateDirect(uv.length * 4)
+                        .order(ByteOrder.nativeOrder()).asFloatBuffer();
+                ub.put(uv); ub.position(0);
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex);
+                GLES20.glVertexAttribPointer(6, 2, GLES20.GL_FLOAT, false, 0, pb);
+                GLES20.glEnableVertexAttribArray(6);
+                GLES20.glVertexAttribPointer(7, 2, GLES20.GL_FLOAT, false, 0, ub);
+                GLES20.glEnableVertexAttribArray(7);
+                GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 6);
+                GLES20.glDisableVertexAttribArray(6);
+                GLES20.glDisableVertexAttribArray(7);
+            }
+            GLES20.glUseProgram(0);
+            GLES20.glDisable(GLES20.GL_BLEND);
+        }
+
         // Mode atur zona: dispatchTouchEvent dipotong sebelum listener
         // gesture zoom bawaan GLSurfaceView20 mengonsumsi event.
         @Override public boolean dispatchTouchEvent(MotionEvent e) {
@@ -911,11 +1030,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (!aiEnabled || !playRequested || playerHandle < 0) return;
             if (!grabInFlight) {
                 grabInFlight = true;
+                curGrabMs = System.currentTimeMillis();
                 File tmp = new File(outDir, "ai_tmp.jpg");
                 int r = FunSDK.MediaSnapImage(playerHandle, tmp.getAbsolutePath(), 0);
                 if (r < 0) grabInFlight = false;
             }
-            mainHandler.postDelayed(this, 700);
+            mainHandler.postDelayed(this, 400);
         }
     };
 
@@ -964,6 +1084,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             bmp = BitmapFactory.decodeFile(path);
             if (bmp == null) return;
             ArrayList<float[]> persons = runPersonModel(bmp);
+            predictPersons(persons);
             if (surfaceView instanceof AiOverlayView) {
                 ((AiOverlayView) surfaceView).personBoxes =
                         persons.toArray(new float[0][]);
@@ -1061,8 +1182,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 float bottom = boxes[0][i][2], right = boxes[0][i][3];
                 float cx = (left + right) / 2f, cy = (top + bottom) / 2f;
                 if (!insideZone(cx, cy)) continue;
-                if (isPerson) out.add(new float[]{left, top, right, bottom});
-                else tvs.add(new float[]{left, top, right, bottom});
+                if (isPerson) out.add(new float[]{left, top, right, bottom, sc});
+                else tvs.add(new float[]{left, top, right, bottom, sc});
             }
             lastDetections = allDet.toString();
             if (surfaceView instanceof AiOverlayView) {
@@ -1145,6 +1266,39 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (surfaceView instanceof AiOverlayView) {
             ((AiOverlayView) surfaceView).motionBoxes = boxes.toArray(new float[0][]);
         }
+    }
+
+    // Geser kotak orang mengikuti kecepatan terakhirnya selama umur
+    // frame (snapshot selesai diambil): kotak hasil inferensi memang
+    // posisinya sesuai momen pengambilan frame ~0,5-1 dtk lalu, jadi
+    // tanpa prediksi kotak selalu tertinggal di belakang orang bergerak.
+    private void predictPersons(ArrayList<float[]> persons) {
+        if (persons.isEmpty()) {
+            prevPersonBox = null;
+            return;
+        }
+        float[] best = largestBox(persons.toArray(new float[0][]));
+        float[] bestBefore = best.clone();
+        if (prevPersonBox != null && curGrabMs > prevPersonGrabMs) {
+            float dt = (curGrabMs - prevPersonGrabMs) / 1000f;
+            if (dt > 0.05f && dt < 3f) {
+                float vx = ((best[0] + best[2]) / 2f - (prevPersonBox[0] + prevPersonBox[2]) / 2f) / dt;
+                float vy = ((best[1] + best[3]) / 2f - (prevPersonBox[1] + prevPersonBox[3]) / 2f) / dt;
+                vx = Math.max(-1.2f, Math.min(1.2f, vx));
+                vy = Math.max(-1.2f, Math.min(1.2f, vy));
+                float age = Math.min(1.2f, Math.max(0f,
+                        (System.currentTimeMillis() - curGrabMs) / 1000f));
+                float sx = vx * age, sy = vy * age;
+                for (float[] b : persons) {
+                    b[0] = Math.max(0f, Math.min(1f, b[0] + sx));
+                    b[2] = Math.max(0f, Math.min(1f, b[2] + sx));
+                    b[1] = Math.max(0f, Math.min(1f, b[1] + sy));
+                    b[3] = Math.max(0f, Math.min(1f, b[3] + sy));
+                }
+            }
+        }
+        prevPersonBox = bestBefore;
+        prevPersonGrabMs = curGrabMs;
     }
 
     private static float[] largestBox(float[][] boxes) {
