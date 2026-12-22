@@ -159,6 +159,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         long seenMs;
         int hits;
         float velX, velY;
+        float peakScore; // skor halus tertinggi yg pernah dicapai track ini
     }
     private final ArrayList<StableTrack> stableTracks = new ArrayList<StableTrack>();
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
@@ -177,6 +178,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private long followMoveStartMs = 0;
     private float[] followUnionPrev = null;
     private long followUnionPrevMs = 0;
+    // Controller langkah-terbatas (anti-hunting): pusat grup difilter,
+    // durasi gerak dihitung dari kalibrasi laju, jeda ukur-ulang sesudah.
+    private float[] followSmooth = null;
+    private long followCooldownUntilMs = 0;
+    private long lastManualPtzMs = 0;
+    private int followPendingType = -1;
+    private int followPendingCount = 0;
+    private int followGen = 0;
     private long ptzLastSentMs = 0;
     private long ptzLatencyMs = 300; // EMA delay perintah PTZ (balasan 5105)
     private final Runnable followStop = new Runnable() {
@@ -469,6 +478,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     followConfirm = 0;
                     followPrevCenter = null;
                     followUnionPrev = null;
+                    followSmooth = null;
                     followIntegral[0] = 0;
                     followIntegral[1] = 0;
                 }
@@ -618,11 +628,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     // Semantik native (field log bStop; MyDirection asli):
                     // startStop=0 = MULAI, 1 = STOP. Tahan = mulai, lepas = stop.
                     if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                        // Manual mengambil alih: batalkan tracking aktif
+                        // supaya auto-follow tidak melawan tombol user.
+                        cancelFollowForManual();
                         ptz(type, 0, speed);
                         v.setPressed(true);
                         return true;
                     } else if (e.getAction() == MotionEvent.ACTION_UP
                             || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                        lastManualPtzMs = System.currentTimeMillis();
                         ptz(type, 1, speed);
                         v.setPressed(false);
                         return true;
@@ -1250,6 +1264,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             tr.box = dets.get(i).clone();
             tr.seenMs = now;
             tr.hits = 1;
+            tr.peakScore = dets.get(i)[4];
             stableTracks.add(tr);
         }
         ArrayList<StableTrack> pub = new ArrayList<StableTrack>();
@@ -1262,7 +1277,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             }
             // Kotak terlalu kecil (foto/mainan kecil) tidak diterbitkan:
             // orang sungguhan dalam ruangan selalu jauh lebih besar.
-            if ((tr.hits >= 2 || tr.box[4] >= 0.6f) && (tr.box[3] - tr.box[1]) >= 0.12f) pub.add(tr);
+            // Latch skor puncak: track hanya tampil setelah skor halusnya
+            // pernah >=0.50. Benda mirip-orang yang hanya mencapai ~0.4
+            // (boneka di sepeda, tirai, foto) tidak pernah tampil, sedangkan
+            // orang asli tetap tampil saat skornya turun sesaat (histeresis
+            // anti-kedip di batas bawah 0.32).
+            if (tr.peakScore >= 0.50f && tr.box[4] >= 0.32f
+                    && (tr.hits >= 2 || tr.box[4] >= 0.6f)
+                    && (tr.box[3] - tr.box[1]) >= 0.12f) pub.add(tr);
         }
         pub.sort((a, b) -> Float.compare(b.box[4], a.box[4]));
         ArrayList<float[]> out = new ArrayList<float[]>();
@@ -1327,6 +1349,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     for (int k = 0; k < 4; k++) tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
                 }
                 tr.box[4] = (1 - alpha) * tr.box[4] + alpha * d[4];
+                if (tr.box[4] > tr.peakScore) tr.peakScore = tr.box[4];
                 if (highStage) tr.hits++;
                 tr.seenMs = now;
                 if (dtSec > 0.05f) {
@@ -1621,8 +1644,25 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         return best;
     }
 
+    // Stop terjadwal: satu-satunya jalur berhenti untuk gerakan tracking.
+    // Durasi sudah dihitung di awal gerak (budget/rate), jadi tidak ada
+    // lagi penantian "eStop lewat nol" dari error berisik.
+    private final Runnable followTimedStop = new Runnable() {
+        @Override public void run() {
+            if (followType >= 0) {
+                log("TRACK STOP terjadwal type=" + followType
+                        + " durMs=" + (System.currentTimeMillis() - followMoveStartMs));
+            }
+            stopFollowMove();
+        }
+    };
+
     private void stopFollowMove() {
-        mainHandler.removeCallbacks(followSafety);
+        mainHandler.removeCallbacks(followTimedStop);
+        followGen++;
+        followPendingType = -1;
+        followPendingCount = 0;
+        followCooldownUntilMs = System.currentTimeMillis() + 900;
         if (followType >= 0) {
             final int ft = followType, fs = followSpeed;
             followType = -1;
@@ -1630,21 +1670,40 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
     }
 
-    private final Runnable followSafety = new Runnable() {
-        @Override public void run() {
-            if (followType >= 0) {
-                log("TRACK safety-stop: gerakan melebihi batas aman");
-                stopFollowMove();
-            }
+    // Tombol PTZ manual ditekan: tracking mundur total dan tidak boleh
+    // mengambil alih lagi selama 1,5 dtk supaya tidak melawan user.
+    private void cancelFollowForManual() {
+        lastManualPtzMs = System.currentTimeMillis();
+        mainHandler.removeCallbacks(followTimedStop);
+        followGen++;
+        followPendingType = -1;
+        followPendingCount = 0;
+        followSmooth = null;
+        followCooldownUntilMs = System.currentTimeMillis() + 1500;
+        if (followType >= 0) {
+            final int ft = followType, fs = followSpeed;
+            followType = -1;
+            mainHandler.post(() -> ptz(ft, 1, fs));
         }
-    };
+    }
 
-    // Tracking kontinu multi-orang: target = pusat gabungan (union) semua
-    // kotak orang hasil smoothing, supaya semua orang muat di frame dan
-    // tidak ada perang kunci-target. Kontrol PD atas error prediksi
-    // (tanpa integral: pada plant integrator + delay, integral hanya
-    // membuat osilasi). Berhenti mendahului sebesar delay perintah
-    // terukur. Kehilangan target = STOP segera (pengaman anti-muter).
+    // Tracking multi-orang anti-hunting: target = pusat gabungan (union)
+    // semua kotak orang tersmoothing, supaya semua orang muat di frame
+    // dan tidak ada perang kunci-target (permintaan user).
+    //
+    // Kenapa bukan PD kontinu: pada sesi terukur sebelumnya, derivatif
+    // dari error mentah + ekstrapolasi kecepatan memicu START saat target
+    // sudah di tengah (ex=0.02) dan membalik arah tiap beberapa detik.
+    // Kontrol baru bersifat langkah-terbatas:
+    // 1) pusat union di-clamp ke frame, dilimit laju perubahannya, dan
+    //    di-EMA — lonjakan akibat jumlah kotak berubah tidak meloncat;
+    // 2) deadzone posisi nyata pan 0.14 / tilt 0.17: di dalam tidak gerak;
+    // 3) arah harus konsisten 2 tick (kecuali error besar >=0.32);
+    // 4) durasi gerak dihitung dari budget error / laju sudut terkalibrasi
+    //    dikurangi cadangan delay perintah, lalu STOP terjadwal;
+    // 5) jeda tenang 0.9 dtk sesudah stop untuk mengukur posisi nyata
+    //    sebelum koreksi berikutnya (plant punya delay cloud ~0.3 dtk).
+    // Kehilangan target = STOP segera (pengaman anti-muter ke belakang).
     private void aiFollowTick() {
         long now = System.currentTimeMillis();
         float[][] src = (surfaceView instanceof AiOverlayView)
@@ -1655,82 +1714,89 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             for (float[] b : src) {
                 if (b == null || b.length < 5 || b[4] < 0.50f) continue;
                 if ((b[3] - b[1]) < 0.12f) continue;
-                minX = Math.min(minX, b[0]); minY = Math.min(minY, b[1]);
-                maxX = Math.max(maxX, b[2]); maxY = Math.max(maxY, b[3]);
+                float x1 = clamp01(b[0]), y1 = clamp01(b[1]);
+                float x2 = clamp01(b[2]), y2 = clamp01(b[3]);
+                if (x2 - x1 < 0.03f || y2 - y1 < 0.12f) continue;
+                minX = Math.min(minX, x1); minY = Math.min(minY, y1);
+                maxX = Math.max(maxX, x2); maxY = Math.max(maxY, y2);
                 cnt++;
             }
         }
         if (cnt == 0) {
             followConfirm = 0;
-            followUnionPrev = null;
+            followSmooth = null;
+            followPendingType = -1;
+            followPendingCount = 0;
             stopFollowMove();
             return;
         }
         float ucx = (minX + maxX) / 2f, ucy = (minY + maxY) / 2f;
-        float vx = 0f, vy = 0f;
-        if (followUnionPrev != null && curGrabMs > followUnionPrevMs) {
-            float dtg = (curGrabMs - followUnionPrevMs) / 1000f;
-            if (dtg > 0.05f && dtg < 3f) {
-                vx = clampVel((ucx - followUnionPrev[0]) / dtg);
-                vy = clampVel((ucy - followUnionPrev[1]) / dtg);
-            }
+        if (followSmooth == null) {
+            followSmooth = new float[]{ucx, ucy};
+        } else {
+            // EMA 0.35 + limit langkah 0.05/tick: pusat tidak bisa melompat
+            // walau kotak gabung/hilang mendadak.
+            float sx = (ucx - followSmooth[0]) * 0.35f;
+            float sy = (ucy - followSmooth[1]) * 0.35f;
+            followSmooth[0] += Math.max(-0.05f, Math.min(0.05f, sx));
+            followSmooth[1] += Math.max(-0.05f, Math.min(0.05f, sy));
         }
-        followUnionPrev = new float[]{ucx, ucy};
-        followUnionPrevMs = curGrabMs;
         followConfirm++;
-        if (followConfirm < 2 && followType < 0) return;
+        if (followType >= 0) return; // gerak terjadwal jalan; stop terjadwal yg memutuskan
+        if (now < followCooldownUntilMs) return;
+        if (now - lastManualPtzMs < 1500) return;
 
-        float age = Math.min(1.2f, Math.max(0f, (now - curGrabMs) / 1000f));
-        float ex = ucx + vx * age - 0.5f;
-        float ey = ucy + vy * age - 0.5f;
-        float dtTick = lastTickMs > 0 ? (now - lastTickMs) / 1000f : 0.6f;
-        dtTick = Math.max(0.1f, Math.min(2f, dtTick));
-        float edxRaw = (ex - followPrevErr[0]) / dtTick;
-        float edyRaw = (ey - followPrevErr[1]) / dtTick;
-        // Derivatif difilter: error mentah berisik (jitter deteksi)
-        // menguatkan osilasi bila dipakai langsung (bounce kiri-kanan).
-        followEdxF = 0.6f * followEdxF + 0.4f * edxRaw;
-        followEdyF = 0.6f * followEdyF + 0.4f * edyRaw;
-        float edx = followEdxF;
-        float edy = followEdyF;
-        final float KP = 1.2f, KD = 0.45f;
-        float ux = KP * ex + KD * edx;
-        float uy = KP * ey + KD * edy;
-        followPrevErr[0] = ex;
-        followPrevErr[1] = ey;
-        lastTickMs = now;
-
-        boolean isPan = Math.abs(ux) >= Math.abs(uy);
-        float u = isPan ? ux : uy;
-        float e = isPan ? ex : ey;
-        float ed = isPan ? edx : edy;
-        int wantType = isPan ? (u > 0 ? PAN_LEFT : PAN_RIGHT)
-                             : (u > 0 ? TILT_DOWN : TILT_UP);
-        int wantSpeed = isPan ? (Math.abs(u) > 0.6f ? 2 : 1) : 1;
-        if (followType >= 0) {
-            float latSec = ptzLatencyMs / 1000f;
-            float eStop = e + ed * latSec;
-            boolean crossZero = (e > 0) != (eStop > 0);
-            boolean settled = Math.abs(eStop) < 0.08f;
-            boolean wrongWay = wantType != followType && Math.abs(u) > 0.20f;
-            boolean tooLong = now - followMoveStartMs > 4000;
-            if (crossZero || settled || wrongWay || tooLong) {
-                log("TRACK STOP type=" + followType + " eStop=" + String.format("%.2f", eStop)
-                        + " lat=" + ptzLatencyMs + "ms");
-                stopFollowMove();
-            }
+        float ex = followSmooth[0] - 0.5f;
+        float ey = followSmooth[1] - 0.5f;
+        final float DZ_PAN = 0.14f, DZ_TILT = 0.17f;
+        float rPan = Math.abs(ex) / DZ_PAN;
+        float rTilt = Math.abs(ey) / DZ_TILT;
+        if (rPan < 1f && rTilt < 1f) {
+            followPendingType = -1;
+            followPendingCount = 0;
             return;
         }
-        if (Math.abs(u) < (isPan ? 0.30f : 0.35f)) return;
+        boolean isPan = rPan >= rTilt;
+        int wantType = isPan ? (ex > 0 ? PAN_LEFT : PAN_RIGHT)
+                             : (ey > 0 ? TILT_DOWN : TILT_UP);
+        float ae = isPan ? Math.abs(ex) : Math.abs(ey);
+        if (wantType == followPendingType) {
+            followPendingCount++;
+        } else {
+            followPendingType = wantType;
+            followPendingCount = 1;
+        }
+        if (followPendingCount < 2 && ae < 0.32f) return;
+
+        int wantSpeed;
+        float rate;
+        float settleMargin;
+        if (isPan) {
+            wantSpeed = ae > 0.36f ? 2 : 1;
+            rate = wantSpeed == 2 ? 0.30f : 0.14f;
+            settleMargin = 0.07f;
+        } else {
+            wantSpeed = 1;
+            rate = 0.12f;
+            settleMargin = 0.09f;
+        }
+        // Budget gerak: berhenti menyisakan settleMargin di dalam deadzone,
+        // dikurangi perjalanan selama delay perintah stop (~0.25 dtk).
+        float budget = Math.max(0.04f, ae - settleMargin - rate * 0.25f);
+        long dur = Math.max(250, Math.min(2200, (long) (budget / rate * 1000f)));
+
         followType = wantType;
         followSpeed = wantSpeed;
         followMoveStartMs = now;
+        followGen++;
+        followPendingType = -1;
+        followPendingCount = 0;
         log("TRACK START ex=" + String.format("%.2f", ex) + " ey=" + String.format("%.2f", ey)
-                + " ux=" + String.format("%.2f", ux) + " uy=" + String.format("%.2f", uy)
-                + " type=" + wantType + " spd=" + wantSpeed + " lat=" + ptzLatencyMs + "ms grup=" + cnt);
+                + " type=" + wantType + " spd=" + wantSpeed + " dur=" + dur
+                + "ms lat=" + ptzLatencyMs + "ms grup=" + cnt);
         mainHandler.post(() -> ptz(wantType, 0, wantSpeed));
-        mainHandler.removeCallbacks(followSafety);
-        mainHandler.postDelayed(followSafety, 2500);
+        mainHandler.removeCallbacks(followTimedStop);
+        mainHandler.postDelayed(followTimedStop, dur);
     }
 
     private static float clampIntegral(float v) {
@@ -1902,11 +1968,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // App asli stop di pause (XMMediaPlayer.u). Restart otomatis terjadi
     // di surfaceChanged bila playRequested.
     private void stopPlayer() {
-        mainHandler.removeCallbacks(followStop);
-        if (followType >= 0) {
-            ptz(followType, 1, followSpeed);
-            followType = -1;
-        }
+        stopFollowMove();
+        followSmooth = null;
         mainHandler.removeCallbacks(streamWatchdog);
         mainHandler.removeCallbacks(aiGrab);
         grabInFlight = false;
