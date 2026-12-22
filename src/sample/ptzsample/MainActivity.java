@@ -1298,16 +1298,21 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // (boneka di sepeda, tirai, foto) tidak pernah tampil, sedangkan
             // orang asli tetap tampil saat skornya turun sesaat (histeresis
             // anti-kedip di batas bawah 0.32).
+            float bcx = (tr.box[0] + tr.box[2]) / 2f, bcy = (tr.box[1] + tr.box[3]) / 2f;
             if (tr.peakScore >= 0.50f && tr.box[4] >= 0.32f
                     && (tr.hits >= 2 || tr.box[4] >= 0.6f)
+                    && bcx >= -0.05f && bcx <= 1.05f && bcy >= -0.05f && bcy <= 1.05f
                     && (tr.box[3] - tr.box[1]) >= 0.12f) pub.add(tr);
         }
         pub.sort((a, b) -> Float.compare(b.box[4], a.box[4]));
         ArrayList<float[]> out = new ArrayList<float[]>();
         for (StableTrack tr : pub) {
             boolean dup = false;
+            int overlapCount = 0;
             for (float[] k : out) {
-                if (boxIou(tr.box, k) > 0.4f) { dup = true; break; }
+                float biou = boxIou(tr.box, k);
+                if (biou > 0.4f) { dup = true; break; }
+                if (biou > 0.15f) overlapCount++;
                 // Box parsial di dalam box utuh orang yang sama (mis.
                 // badan-atas bayi di dalam box full-body): IoU-nya kecil
                 // (~0.26) tetapi pusatnya di dalam box besar dan areanya
@@ -1316,8 +1321,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 float tArea = Math.max(0f, tr.box[2] - tr.box[0]) * Math.max(0f, tr.box[3] - tr.box[1]);
                 float kArea = Math.max(0f, k[2] - k[0]) * Math.max(0f, k[3] - k[1]);
                 if (tcx >= k[0] && tcx <= k[2] && tcy >= k[1] && tcy <= k[3]
-                        && kArea > 0 && tArea < 0.65f * kArea) { dup = true; break; }
+                        && kArea > 0 && tArea < 0.80f * kArea) { dup = true; break; }
             }
+            // Box gabungan yang menimpa dua orang sekaligus (overlap
+            // >0.15 dengan >=2 box terbit) bukan orang tambahan.
+            if (overlapCount >= 2) dup = true;
             if (!dup) {
                 // Coast: majukan kotak mengikuti kecepatan track selama
                 // belum terlihat lagi (maksimal 1 dtk prediksi).
@@ -1331,6 +1339,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 if (coast > 0) {
                     pb[0] += tr.velX * coast; pb[2] += tr.velX * coast;
                     pb[1] += tr.velY * coast; pb[3] += tr.velY * coast;
+                }
+                // Jangan terbitkan box yang terlempar jauh keluar frame
+                // oleh ekstrapolasi coast (terlihat sebagai FP di tepi).
+                for (int qi = 0; qi < 4; qi++) {
+                    pb[qi] = Math.max(-0.10f, Math.min(1.10f, pb[qi]));
                 }
                 out.add(pb);
             }
@@ -1794,12 +1807,17 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         int cnt = 0;
         if (src != null) {
             for (float[] b : src) {
-                // Ambang follow 0.38 (bukan 0.50): semua kotak terbit sudah
+                // Ambang follow 0.34 (bukan 0.50): semua kotak terbit sudah
                 // lolos latch peak>=0.50, jadi yang skornya turun sesaat
                 // saat bergerak/blur tetap dikejar; benda yang tidak pernah
                 // mencapai 0.50 (sepeda/tirai) tidak pernah terbit sama sekali.
-                if (b == null || b.length < 5 || b[4] < 0.38f) continue;
+                // 0.34 (mendekati lantai publish 0.32) mencegah box gabungan
+                // bayi+dewasa yang skor halusnya berosilasi 0.37-0.47 keluar-
+                // masuk grup follow dan membuat pusat union meloncat.
+                if (b == null || b.length < 5 || b[4] < 0.34f) continue;
                 if ((b[3] - b[1]) < 0.12f) continue;
+                float bcx2 = (b[0] + b[2]) / 2f, bcy2 = (b[1] + b[3]) / 2f;
+                if (bcx2 < -0.05f || bcx2 > 1.05f || bcy2 < -0.05f || bcy2 > 1.05f) continue;
                 float x1 = clamp01(b[0]), y1 = clamp01(b[1]);
                 float x2 = clamp01(b[2]), y2 = clamp01(b[3]);
                 if (x2 - x1 < 0.03f || y2 - y1 < 0.12f) continue;
@@ -1864,10 +1882,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         // grup bergerak, dibatasi 0.10 frame, supaya langkah koreksi
         // mendarat di tempat orang akan berada (bukan tertinggal di
         // posisi lama). Diam bila kecepatan kecil (anti-hunting tetap).
+        // Saat frame hampir penuh, "kecepatan" pusat grup sering hanya
+        // efek box gabungan berubah bentuk, bukan orang berpindah:
+        // lead diperkecil separuh agar tidak memicu langkah palsu.
+        float leadScale = fit > 0.80f ? 0.25f : 0.5f;
         float leadX = Math.abs(followVelX) > 0.06f
-                ? Math.max(-0.10f, Math.min(0.10f, followVelX * 0.5f)) : 0f;
+                ? Math.max(-0.10f, Math.min(0.10f, followVelX * leadScale)) : 0f;
         float leadY = Math.abs(followVelY) > 0.06f
-                ? Math.max(-0.10f, Math.min(0.10f, followVelY * 0.5f)) : 0f;
+                ? Math.max(-0.10f, Math.min(0.10f, followVelY * leadScale)) : 0f;
         float ex = ex0 + leadX;
         float ey = ey0 + leadY;
         boolean outX = Math.abs(followVelX) > 0.08f && ex0 != 0f
@@ -1876,8 +1898,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 && ((followVelY > 0) == (ey0 > 0));
         // Deadzone menyusut saat orang bergerak menjauh dari tengah
         // (cegah ketinggalan menuju tepi), tetap lebar saat diam.
-        final float DZ_PAN = outX ? 0.10f : 0.14f;
-        final float DZ_TILT = outY ? 0.12f : 0.17f;
+        // Saat orang makin memenuhi frame, deadzone dilebarkan bertahap
+        // (mulai fit 0.70, maks +0.16): tidak ada pan/tilt yang bisa
+        // memuat semua lebih baik (zoom-fit yang menangani), dan pusat
+        // union yang meloncat karena box tepi/box gabungan berubah
+        // bentuk tidak lagi menggeser kamera kiri-kanan.
+        float fitExtra = fit > 0.70f ? Math.min(0.16f, (fit - 0.70f) * 0.8f) : 0f;
+        final float DZ_PAN = (outX ? 0.10f : 0.14f) + fitExtra;
+        final float DZ_TILT = (outY ? 0.12f : 0.17f) + fitExtra;
         float rPan = Math.abs(ex) / DZ_PAN;
         float rTilt = Math.abs(ey) / DZ_TILT;
         if (rPan < 1f && rTilt < 1f) {
@@ -1906,6 +1934,19 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         int wantType = isPan ? (ex > 0 ? PAN_LEFT : PAN_RIGHT)
                              : (ey > 0 ? TILT_DOWN : TILT_UP);
         float ae = isPan ? Math.abs(ex) : Math.abs(ey);
+        // Anti flip-flop: membalik arah dari langkah terakhir pada sumbu
+        // yang sama hanya untuk error besar (>=0.30) dalam 5 dtk terakhir.
+        // Error kecil bolak-balik adalah khas pusat union yang meloncat
+        // karena box tepi flicker, bukan orang benar-benar berpindah sisi.
+        boolean opposite = (lastStoppedType == PAN_LEFT && wantType == PAN_RIGHT)
+                || (lastStoppedType == PAN_RIGHT && wantType == PAN_LEFT)
+                || (lastStoppedType == TILT_UP && wantType == TILT_DOWN)
+                || (lastStoppedType == TILT_DOWN && wantType == TILT_UP);
+        if (opposite && lastStoppedType >= 0 && now - lastStoppedMs < 5000 && ae < 0.30f) {
+            followPendingType = -1;
+            followPendingCount = 0;
+            return;
+        }
         // Koreksi lanjutan searah dengan langkah sebelumnya tidak perlu
         // menunggu jeda tenang penuh: orang yang masih bergerak menjauh
         // dikejar lagi setelah 0.4 dtk. Arah baru tetap cooldown 0.9 dtk
