@@ -156,6 +156,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         float[] box;
         long seenMs;
         int hits;
+        float velX, velY;
     }
     private final ArrayList<StableTrack> stableTracks = new ArrayList<StableTrack>();
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
@@ -1147,8 +1148,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (bmp == null) return;
             // Estimasi geseran global kamera antar-snapshot (untuk
             // kompensasi kotak selama PTZ bergerak, lihat AiOverlayView).
-            updateCamVelocity(bmp);
-            ArrayList<float[]> persons = smoothPersons(runPersonModel(bmp));
+            float[] camShift = updateCamVelocity(bmp);
+            ArrayList<float[]> persons = smoothPersons(runPersonModel(bmp), camShift);
             // Salin kotak mentah (sebelum prediksi) untuk tracking: memakai
             // kotak hasil prediksi sebagai target membuat loop umpan-balik.
             float[][] rawCopy = new float[persons.size()][];
@@ -1197,38 +1198,33 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         return ua > 0 ? inter / ua : 0f;
     }
 
-    // Stabilisasi antar-frame: cocokkan deteksi ke track terdekat,
-    // haluskan koordinat/skor (EMA), terbitkan hanya yang terkonfirmasi
-    // 2 frame (atau skor tinggi), dan pertahankan 2,5 dtk setelah hilang.
-    private ArrayList<float[]> smoothPersons(ArrayList<float[]> dets) {
+    // Stabilisasi ala ByteTrack + kompensasi gerakan kamera (BoT-SORT mini):
+    // 1) semua track di-warp oleh geseran global kamera antar-snapshot
+    //    sebelum pencocokan, sehingga gerak PTZ tidak mengacaukan identitas;
+    // 2) asosiasi dua tahap: deteksi skor>=0.35 boleh membuat track baru,
+    //    deteksi rendah (0.12-0.35) hanya melanjutkan track yang ada
+    //    (menjaga kontinuitas saat blur/gerakan cepat tanpa false baru);
+    // 3) pencocokan memakai posisi prediksi dari kecepatan track;
+    // 4) output didedupe berdasarkan IoU (anti kotak ganda).
+    private ArrayList<float[]> smoothPersons(ArrayList<float[]> dets, float[] camShift) {
         long now = curGrabMs;
-        boolean[] used = new boolean[dets.size()];
+        float dtSec = 0.5f;
         for (StableTrack tr : stableTracks) {
-            int best = -1;
-            float bd = Float.MAX_VALUE;
-            for (int i = 0; i < dets.size(); i++) {
-                if (used[i]) continue;
-                float d = centerDist(dets.get(i), tr.box);
-                if (d < bd) { bd = d; best = i; }
-            }
-            if (best >= 0 && bd < 0.25f) {
-                used[best] = true;
-                float[] d = dets.get(best);
-                for (int k = 0; k < 4; k++) tr.box[k] = 0.5f * tr.box[k] + 0.5f * d[k];
-                tr.box[4] = 0.5f * tr.box[4] + 0.5f * d[4];
-                tr.hits++;
-                tr.seenMs = now;
-            }
+            tr.box[0] += camShift[0]; tr.box[2] += camShift[0];
+            tr.box[1] += camShift[1]; tr.box[3] += camShift[1];
         }
+        boolean[] used = new boolean[dets.size()];
+        matchTracks(dets, used, true, now, dtSec);
+        matchTracks(dets, used, false, now, dtSec);
         for (int i = 0; i < dets.size(); i++) {
-            if (used[i]) continue;
+            if (used[i] || dets.get(i)[4] < 0.35f) continue;
             StableTrack tr = new StableTrack();
             tr.box = dets.get(i).clone();
             tr.seenMs = now;
             tr.hits = 1;
             stableTracks.add(tr);
         }
-        ArrayList<float[]> out = new ArrayList<float[]>();
+        ArrayList<StableTrack> pub = new ArrayList<StableTrack>();
         java.util.Iterator<StableTrack> it = stableTracks.iterator();
         while (it.hasNext()) {
             StableTrack tr = it.next();
@@ -1236,9 +1232,66 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 it.remove();
                 continue;
             }
-            if (tr.hits >= 2 || tr.box[4] >= 0.6f) out.add(tr.box.clone());
+            if (tr.hits >= 2 || tr.box[4] >= 0.6f) pub.add(tr);
+        }
+        pub.sort((a, b) -> Float.compare(b.box[4], a.box[4]));
+        ArrayList<float[]> out = new ArrayList<float[]>();
+        for (StableTrack tr : pub) {
+            boolean dup = false;
+            for (float[] k : out) {
+                if (boxIou(tr.box, k) > 0.4f) { dup = true; break; }
+            }
+            if (!dup) out.add(tr.box.clone());
         }
         return out;
+    }
+
+    private void matchTracks(ArrayList<float[]> dets, boolean[] used, boolean highStage,
+                             long now, float dtSec) {
+        for (StableTrack tr : stableTracks) {
+            float pcx = (tr.box[0] + tr.box[2]) / 2f + tr.velX * dtSec;
+            float pcy = (tr.box[1] + tr.box[3]) / 2f + tr.velY * dtSec;
+            int best = -1;
+            float bd = Float.MAX_VALUE;
+            for (int i = 0; i < dets.size(); i++) {
+                if (used[i]) continue;
+                float[] d = dets.get(i);
+                boolean isHigh = d[4] >= 0.35f;
+                if (isHigh != highStage) continue;
+                float dcx = (d[0] + d[2]) / 2f, dcy = (d[1] + d[3]) / 2f;
+                float dist = (float) Math.hypot(dcx - pcx, dcy - pcy);
+                if (dist < bd) { bd = dist; best = i; }
+            }
+            if (best >= 0 && bd < 0.30f) {
+                used[best] = true;
+                float[] d = dets.get(best);
+                float alpha = highStage ? 0.5f : 0.3f;
+                float prevCx = (tr.box[0] + tr.box[2]) / 2f;
+                float prevCy = (tr.box[1] + tr.box[3]) / 2f;
+                for (int k = 0; k < 4; k++) tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
+                tr.box[4] = (1 - alpha) * tr.box[4] + alpha * d[4];
+                if (highStage) tr.hits++;
+                tr.seenMs = now;
+                if (dtSec > 0.05f) {
+                    float nvx = ((d[0] + d[2]) / 2f - prevCx) / dtSec;
+                    float nvy = ((d[1] + d[3]) / 2f - prevCy) / dtSec;
+                    tr.velX = 0.5f * tr.velX + 0.5f * clampVel(nvx);
+                    tr.velY = 0.5f * tr.velY + 0.5f * clampVel(nvy);
+                }
+            }
+        }
+    }
+
+    private static float clampVel(float v) {
+        return Math.max(-1.5f, Math.min(1.5f, v));
+    }
+
+    private static float boxIou(float[] a, float[] b) {
+        float x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+        float x2 = Math.min(a[2], b[2]), y2 = Math.min(a[3], b[3]);
+        float inter = Math.max(0f, x2 - x1) * Math.max(0f, y2 - y1);
+        float ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter;
+        return ua > 0 ? inter / ua : 0f;
     }
 
     // YOLO11n-seg (logical, format Ultralytics): output box/cls/coeff
@@ -1287,7 +1340,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     if (sc < 0.25f) continue;
                     int cls = classRaw[i] & 0xFF;
                     allScored.add(new float[]{sc, cls});
-                    if (cls == 0 && sc >= 0.35f) {
+                    if (cls == 0 && sc >= 0.12f) {
                         cand.add(new float[]{sc, cls,
                                 boxes[i * 4] / S, boxes[i * 4 + 1] / S,
                                 boxes[i * 4 + 2] / S, boxes[i * 4 + 3] / S});
@@ -1395,8 +1448,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // Perbarui kecepatan semu kamera (EMA) dari geseran antar-snapshot.
     // Dipakai AiOverlayView untuk menggeser kotak mengikuti gerakan
     // kamera sejak snapshot kotak itu diambil (kompensasi pan).
-    private void updateCamVelocity(Bitmap bmp) {
+    private float[] updateCamVelocity(Bitmap bmp) {
         float[] gray = smallGray(bmp);
+        float[] shiftNorm = new float[]{0f, 0f};
         if (prevShiftGray != null && curGrabMs > prevShiftGrabMs) {
             float[] sh = estimateGlobalShift(prevShiftGray, gray);
             float dt = (curGrabMs - prevShiftGrabMs) / 1000f;
@@ -1405,6 +1459,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 float vy = (sh[1] / 90f) / dt;
                 camVelX = 0.6f * camVelX + 0.4f * vx;
                 camVelY = 0.6f * camVelY + 0.4f * vy;
+                shiftNorm[0] = sh[0] / 160f;
+                shiftNorm[1] = sh[1] / 90f;
             }
         } else {
             camVelX = 0f;
@@ -1416,6 +1472,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             ((AiOverlayView) surfaceView).camVelX = camVelX;
             ((AiOverlayView) surfaceView).camVelY = camVelY;
         }
+        return shiftNorm;
     }
 
     // Deteksi gerak frame-diff: menangkap bayi merangkak/berguling yang
