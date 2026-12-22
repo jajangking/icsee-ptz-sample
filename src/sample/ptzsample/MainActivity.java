@@ -112,6 +112,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // model orang COCO (TFLite) + deteksi gerak frame-diff untuk bayi yang
     // merangkak/berguling dan sering kelewat dari detektor bawaan kamera.
     private boolean aiEnabled = true;
+    private boolean motionEnabled = false; // deteksi gerak dimatikan: fokus deteksi bayi (orang)
     private boolean grabInFlight = false;
     private long lastFrameMs = 0;
     // Watchdog stream: bila tidak ada frame (msg 5508) >12 dtk padahal
@@ -1111,7 +1112,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 ((AiOverlayView) surfaceView).personBoxes =
                         persons.toArray(new float[0][]);
             }
-            runMotionDiff(bmp);
+            if (motionEnabled) {
+                runMotionDiff(bmp);
+            } else if (surfaceView instanceof AiOverlayView) {
+                ((AiOverlayView) surfaceView).motionBoxes = new float[0][];
+            }
             if (aiTestNext) {
                 aiTestNext = false;
                 AiOverlayView ov = surfaceView instanceof AiOverlayView ? (AiOverlayView) surfaceView : null;
