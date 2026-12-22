@@ -186,6 +186,17 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private int followPendingType = -1;
     private int followPendingCount = 0;
     private int followGen = 0;
+    // Lead gerak + zoom-fit: kecepatan grup tersmoothing, tipe langkah
+    // terakhir (untuk cooldown pendek khusus koreksi searah lanjutan).
+    private float followVelX = 0f, followVelY = 0f;
+    private int lastStoppedType = -1;
+    private long lastStoppedMs = 0;
+    private boolean zoomActive = false;
+    private int zoomTypeActive = ZOOM_OUT;
+    private int zoomPulses = 0;
+    private long zoomCooldownUntilMs = 0;
+    private float zoomSizeBefore = 0f;
+    private boolean zoomBadDirection = false;
     private long ptzLastSentMs = 0;
     private long ptzLatencyMs = 300; // EMA delay perintah PTZ (balasan 5105)
     private final Runnable followStop = new Runnable() {
@@ -479,6 +490,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     followPrevCenter = null;
                     followUnionPrev = null;
                     followSmooth = null;
+                    followVelX = 0f;
+                    followVelY = 0f;
+                    zoomPulses = 0;
+                    zoomBadDirection = false;
+                    zoomSizeBefore = 0f;
                     followIntegral[0] = 0;
                     followIntegral[1] = 0;
                 }
@@ -1657,14 +1673,40 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
     };
 
+    // Stop pulse zoom terjadwal (zoom-out untuk fit, atau zoom-in sekali
+    // bila terbukti arah zoom-out terbalik di kamera ini).
+    private final Runnable followZoomStop = new Runnable() {
+        @Override public void run() {
+            if (!zoomActive) return;
+            final int zt = zoomTypeActive;
+            zoomActive = false;
+            zoomCooldownUntilMs = System.currentTimeMillis() + 4000;
+            log("TRACK ZOOM STOP type=" + zt);
+            ptz(zt, 1, 2);
+        }
+    };
+
+    private void stopZoomPulse() {
+        mainHandler.removeCallbacks(followZoomStop);
+        if (zoomActive) {
+            final int zt = zoomTypeActive;
+            zoomActive = false;
+            zoomCooldownUntilMs = System.currentTimeMillis() + 4000;
+            mainHandler.post(() -> ptz(zt, 1, 2));
+        }
+    }
+
     private void stopFollowMove() {
         mainHandler.removeCallbacks(followTimedStop);
+        stopZoomPulse();
         followGen++;
         followPendingType = -1;
         followPendingCount = 0;
         followCooldownUntilMs = System.currentTimeMillis() + 900;
         if (followType >= 0) {
             final int ft = followType, fs = followSpeed;
+            lastStoppedType = ft;
+            lastStoppedMs = System.currentTimeMillis();
             followType = -1;
             mainHandler.post(() -> ptz(ft, 1, fs));
         }
@@ -1675,10 +1717,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private void cancelFollowForManual() {
         lastManualPtzMs = System.currentTimeMillis();
         mainHandler.removeCallbacks(followTimedStop);
+        stopZoomPulse();
         followGen++;
         followPendingType = -1;
         followPendingCount = 0;
         followSmooth = null;
+        followVelX = 0f;
+        followVelY = 0f;
         followCooldownUntilMs = System.currentTimeMillis() + 1500;
         if (followType >= 0) {
             final int ft = followType, fs = followSpeed;
@@ -1702,7 +1747,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // 4) durasi gerak dihitung dari budget error / laju sudut terkalibrasi
     //    dikurangi cadangan delay perintah, lalu STOP terjadwal;
     // 5) jeda tenang 0.9 dtk sesudah stop untuk mengukur posisi nyata
-    //    sebelum koreksi berikutnya (plant punya delay cloud ~0.3 dtk).
+    //    sebelum koreksi berikutnya (plant punya delay cloud ~0.3 dtk);
+    // 6) anti-ketinggalan: kecepatan grup (diukur saat kamera diam)
+    //    memberi lead bidik 0.5 dtk, deadzone menyusut saat orang
+    //    bergerak menjauh, cooldown koreksi searah hanya 0.4 dtk;
+    // 7) zoom-fit: union >86% frame -> zoom-out pulse agar orang full
+    //    (maks 4 pulse per episode fit, cooldown 4 dtk).
     // Kehilangan target = STOP segera (pengaman anti-muter ke belakang).
     private void aiFollowTick() {
         long now = System.currentTimeMillis();
@@ -1712,7 +1762,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         int cnt = 0;
         if (src != null) {
             for (float[] b : src) {
-                if (b == null || b.length < 5 || b[4] < 0.50f) continue;
+                // Ambang follow 0.38 (bukan 0.50): semua kotak terbit sudah
+                // lolos latch peak>=0.50, jadi yang skornya turun sesaat
+                // saat bergerak/blur tetap dikejar; benda yang tidak pernah
+                // mencapai 0.50 (sepeda/tirai) tidak pernah terbit sama sekali.
+                if (b == null || b.length < 5 || b[4] < 0.38f) continue;
                 if ((b[3] - b[1]) < 0.12f) continue;
                 float x1 = clamp01(b[0]), y1 = clamp01(b[1]);
                 float x2 = clamp01(b[2]), y2 = clamp01(b[3]);
@@ -1725,64 +1779,144 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (cnt == 0) {
             followConfirm = 0;
             followSmooth = null;
+            followVelX = 0f;
+            followVelY = 0f;
             followPendingType = -1;
             followPendingCount = 0;
             stopFollowMove();
             return;
         }
         float ucx = (minX + maxX) / 2f, ucy = (minY + maxY) / 2f;
+        float fit = Math.max(maxX - minX, maxY - minY);
+        if (fit < 0.70f) {
+            zoomPulses = 0;
+            zoomBadDirection = false;
+            zoomSizeBefore = 0f;
+        }
         if (followSmooth == null) {
             followSmooth = new float[]{ucx, ucy};
+            followVelX = 0f;
+            followVelY = 0f;
         } else {
-            // EMA 0.35 + limit langkah 0.05/tick: pusat tidak bisa melompat
-            // walau kotak gabung/hilang mendadak.
+            // EMA 0.35 + limit langkah 0.08/tick: pusat tidak bisa melompat
+            // walau kotak gabung/hilang mendadak, tapi cukup cepat mengikuti
+            // orang berjalan (sebelumnya 0.05/tick tertinggal).
             float sx = (ucx - followSmooth[0]) * 0.35f;
             float sy = (ucy - followSmooth[1]) * 0.35f;
-            followSmooth[0] += Math.max(-0.05f, Math.min(0.05f, sx));
-            followSmooth[1] += Math.max(-0.05f, Math.min(0.05f, sy));
+            sx = Math.max(-0.08f, Math.min(0.08f, sx));
+            sy = Math.max(-0.08f, Math.min(0.08f, sy));
+            float dtTick = lastTickMs > 0 ? (now - lastTickMs) / 1000f : 0.5f;
+            dtTick = Math.max(0.1f, Math.min(2f, dtTick));
+            if (followType < 0 && !zoomActive) {
+                // Kecepatan grup hanya diukur saat kamera diam: saat PTZ
+                // bergerak, pergeseran pusat adalah efek gerakan kamera
+                // sendiri, bukan gerakan orang.
+                followVelX = 0.55f * followVelX + 0.45f * clampVel(sx / dtTick);
+                followVelY = 0.55f * followVelY + 0.45f * clampVel(sy / dtTick);
+            } else {
+                followVelX *= 0.7f;
+                followVelY *= 0.7f;
+            }
+            followSmooth[0] += sx;
+            followSmooth[1] += sy;
         }
+        lastTickMs = now;
         followConfirm++;
         if (followType >= 0) return; // gerak terjadwal jalan; stop terjadwal yg memutuskan
-        if (now < followCooldownUntilMs) return;
+        if (zoomActive) return;
         if (now - lastManualPtzMs < 1500) return;
 
-        float ex = followSmooth[0] - 0.5f;
-        float ey = followSmooth[1] - 0.5f;
-        final float DZ_PAN = 0.14f, DZ_TILT = 0.17f;
+        float ex0 = followSmooth[0] - 0.5f;
+        float ey0 = followSmooth[1] - 0.5f;
+        // Lead antisipasi: bidik titik 0.5 dtk di depan pusat grup bila
+        // grup bergerak, dibatasi 0.10 frame, supaya langkah koreksi
+        // mendarat di tempat orang akan berada (bukan tertinggal di
+        // posisi lama). Diam bila kecepatan kecil (anti-hunting tetap).
+        float leadX = Math.abs(followVelX) > 0.06f
+                ? Math.max(-0.10f, Math.min(0.10f, followVelX * 0.5f)) : 0f;
+        float leadY = Math.abs(followVelY) > 0.06f
+                ? Math.max(-0.10f, Math.min(0.10f, followVelY * 0.5f)) : 0f;
+        float ex = ex0 + leadX;
+        float ey = ey0 + leadY;
+        boolean outX = Math.abs(followVelX) > 0.08f && ex0 != 0f
+                && ((followVelX > 0) == (ex0 > 0));
+        boolean outY = Math.abs(followVelY) > 0.08f && ey0 != 0f
+                && ((followVelY > 0) == (ey0 > 0));
+        // Deadzone menyusut saat orang bergerak menjauh dari tengah
+        // (cegah ketinggalan menuju tepi), tetap lebar saat diam.
+        final float DZ_PAN = outX ? 0.10f : 0.14f;
+        final float DZ_TILT = outY ? 0.12f : 0.17f;
         float rPan = Math.abs(ex) / DZ_PAN;
         float rTilt = Math.abs(ey) / DZ_TILT;
         if (rPan < 1f && rTilt < 1f) {
             followPendingType = -1;
             followPendingCount = 0;
+        // Zoom-fit agar orang full di frame: bila union orang >86% frame,
+        // pan/tilt saja tidak cukup (orang memang lebih besar dari FOV).
+        // Zoom-out pulse singkat, cooldown 4 dtk, maks 4 pulse/sesi.
+        // Arah ZOOM_OUT device terverifikasi melebar di HP ini (vendor
+        // enum 8); tidak ada cek arah berbasis fit karena fit juga naik
+        // saat orang mendekati kamera (terconfound jarak subjek).
+        if (fit > 0.86f && now >= zoomCooldownUntilMs && zoomPulses < 4) {
+            zoomTypeActive = ZOOM_OUT;
+            zoomActive = true;
+            zoomPulses++;
+            log("TRACK ZOOM-OUT fit=" + String.format("%.2f", fit) + " pulse=" + zoomPulses);
+            mainHandler.post(() -> ptz(ZOOM_OUT, 0, 2));
+            mainHandler.removeCallbacks(followZoomStop);
+            mainHandler.postDelayed(followZoomStop, 600);
+            return;
+        }
+
             return;
         }
         boolean isPan = rPan >= rTilt;
         int wantType = isPan ? (ex > 0 ? PAN_LEFT : PAN_RIGHT)
                              : (ey > 0 ? TILT_DOWN : TILT_UP);
         float ae = isPan ? Math.abs(ex) : Math.abs(ey);
+        // Koreksi lanjutan searah dengan langkah sebelumnya tidak perlu
+        // menunggu jeda tenang penuh: orang yang masih bergerak menjauh
+        // dikejar lagi setelah 0.4 dtk. Arah baru tetap cooldown 0.9 dtk
+        // (mencegah pantulan akibat pengukuran basi).
+        long earliest = (wantType == lastStoppedType && lastStoppedType >= 0)
+                ? lastStoppedMs + 400 : followCooldownUntilMs;
+        if (now < earliest) return;
         if (wantType == followPendingType) {
             followPendingCount++;
         } else {
             followPendingType = wantType;
             followPendingCount = 1;
         }
-        if (followPendingCount < 2 && ae < 0.32f) return;
+        boolean outwardFast = isPan ? (outX && Math.abs(followVelX) > 0.08f)
+                                    : (outY && Math.abs(followVelY) > 0.08f);
+        if (followPendingCount < 2 && ae < 0.32f && !outwardFast) return;
 
         int wantSpeed;
         float rate;
         float settleMargin;
         if (isPan) {
-            wantSpeed = ae > 0.36f ? 2 : 1;
+            wantSpeed = (ae > 0.36f
+                    || (outX && Math.abs(followVelX) > 0.08f && ae > 0.15f)) ? 2 : 1;
             rate = wantSpeed == 2 ? 0.30f : 0.14f;
             settleMargin = 0.07f;
         } else {
-            wantSpeed = 1;
-            rate = 0.12f;
+            wantSpeed = (ae > 0.35f
+                    || (outY && Math.abs(followVelY) > 0.08f && ae > 0.18f)) ? 2 : 1;
+            rate = wantSpeed == 2 ? 0.20f : 0.12f;
             settleMargin = 0.09f;
         }
         // Budget gerak: berhenti menyisakan settleMargin di dalam deadzone,
         // dikurangi perjalanan selama delay perintah stop (~0.25 dtk).
         float budget = Math.max(0.04f, ae - settleMargin - rate * 0.25f);
+        if (outwardFast) {
+            // Orang bergerak menjauh: kejar posisi proyeksinya 0.8 dtk ke
+            // depan (selama siklus koreksi ini berjalan ia terus bergerak).
+            // Tanpa ini langkah minimum 285ms hanya menempuh ~0.04 frame
+            // sementara orangnya sudah jalan 0.2 frame — tertinggal.
+            float velAxis = Math.abs(isPan ? followVelX : followVelY);
+            float proj = ae + velAxis * 0.8f - 0.03f - rate * 0.25f;
+            if (proj > budget) budget = proj;
+        }
         long dur = Math.max(250, Math.min(2200, (long) (budget / rate * 1000f)));
 
         followType = wantType;
@@ -1793,7 +1927,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         followPendingCount = 0;
         log("TRACK START ex=" + String.format("%.2f", ex) + " ey=" + String.format("%.2f", ey)
                 + " type=" + wantType + " spd=" + wantSpeed + " dur=" + dur
-                + "ms lat=" + ptzLatencyMs + "ms grup=" + cnt);
+                + "ms lat=" + ptzLatencyMs + "ms grup=" + cnt
+                + " vel=" + String.format("%.2f,%.2f", followVelX, followVelY)
+                + " fit=" + String.format("%.2f", fit));
         mainHandler.post(() -> ptz(wantType, 0, wantSpeed));
         mainHandler.removeCallbacks(followTimedStop);
         mainHandler.postDelayed(followTimedStop, dur);
