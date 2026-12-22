@@ -849,10 +849,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // selama PTZ bergerak (bukan membeku di koordinat lama).
             float sx = 0f, sy = 0f;
             if (boxGrabMs > 0) {
-                float age = Math.min(1.5f, Math.max(0f,
+                float age = Math.min(0.6f, Math.max(0f,
                         (System.currentTimeMillis() - boxGrabMs) / 1000f));
-                sx = Math.max(-0.35f, Math.min(0.35f, camVelX * age));
-                sy = Math.max(-0.35f, Math.min(0.35f, camVelY * age));
+                sx = Math.max(-0.35f, Math.min(0.35f, camVelX * age * 0.7f));
+                sy = Math.max(-0.35f, Math.min(0.35f, camVelY * age * 0.7f));
             }
             float[][] pB = shifted(personBoxes, sx, sy);
             float[][] tB = shifted(tvBoxes, sx, sy);
@@ -1156,7 +1156,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             float[][] rawCopy = new float[persons.size()][];
             for (int i = 0; i < persons.size(); i++) rawCopy[i] = persons.get(i).clone();
             lastRawPersons = rawCopy;
-            predictPersons(persons);
+            // Prediksi tampilan tidak lagi di sini: prediksi sudah dilakukan
+            // tracker (kecepatan per track saat publish/coast). Menumpuk
+            // prediksi kedua membuat kotak memantul (overshoot).
             if (surfaceView instanceof AiOverlayView) {
                 AiOverlayView ovp = (AiOverlayView) surfaceView;
                 ovp.personBoxes = persons.toArray(new float[0][]);
@@ -1252,7 +1254,17 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             for (float[] k : out) {
                 if (boxIou(tr.box, k) > 0.4f) { dup = true; break; }
             }
-            if (!dup) out.add(tr.box.clone());
+            if (!dup) {
+                // Coast: majukan kotak mengikuti kecepatan track selama
+                // belum terlihat lagi (maksimal 1 dtk prediksi).
+                float[] pb = tr.box.clone();
+                float coast = Math.min(1.0f, (now - tr.seenMs) / 1000f);
+                if (coast > 0) {
+                    pb[0] += tr.velX * coast; pb[2] += tr.velX * coast;
+                    pb[1] += tr.velY * coast; pb[3] += tr.velY * coast;
+                }
+                out.add(pb);
+            }
         }
         return out;
     }
@@ -1281,7 +1293,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 // Adaptif: objek diam dihaluskan kuat (anti jitter),
                 // objek bergerak tetap responsif.
                 float spd = (float) Math.hypot(tr.velX, tr.velY);
-                float alpha = highStage ? (spd < 0.08f ? 0.10f : 0.5f)
+                float alpha = highStage ? (spd < 0.08f ? 0.10f : 0.35f)
                                         : (spd < 0.08f ? 0.08f : 0.3f);
                 float ncx = (d[0] + d[2]) / 2f, ncy = (d[1] + d[3]) / 2f;
                 float cdist = (float) Math.hypot(ncx - prevCx, ncy - prevCy);
@@ -1484,8 +1496,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             } else if (dt > 0.05f && dt < 3f) {
                 float vx = (sh[0] / 160f) / dt;
                 float vy = (sh[1] / 90f) / dt;
-                camVelX = 0.6f * camVelX + 0.4f * vx;
-                camVelY = 0.6f * camVelY + 0.4f * vy;
+                camVelX = 0.75f * camVelX + 0.25f * vx;
+                camVelY = 0.75f * camVelY + 0.25f * vy;
                 shiftNorm[0] = sh[0] / 160f;
                 shiftNorm[1] = sh[1] / 90f;
             }
@@ -1573,43 +1585,6 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (surfaceView instanceof AiOverlayView) {
             ((AiOverlayView) surfaceView).motionBoxes = boxes.toArray(new float[0][]);
         }
-    }
-
-    // Geser kotak orang mengikuti kecepatan terakhirnya selama umur
-    // frame (snapshot selesai diambil): kotak hasil inferensi memang
-    // posisinya sesuai momen pengambilan frame ~0,5-1 dtk lalu, jadi
-    // tanpa prediksi kotak selalu tertinggal di belakang orang bergerak.
-    private void predictPersons(ArrayList<float[]> persons) {
-        if (persons.isEmpty()) {
-            prevPersonBox = null;
-            return;
-        }
-        float[] best = largestBox(persons.toArray(new float[0][]));
-        float[] bestBefore = best.clone();
-        // Jangan prediksi bila di antara dua frame ada gerakan PTZ:
-        // kecepatan semu dari gerakan kamera akan menggeser kotak keliru.
-        if (lastPtzStartMs > prevPersonGrabMs) prevPersonBox = null;
-        if (prevPersonBox != null && curGrabMs > prevPersonGrabMs) {
-            float dt = (curGrabMs - prevPersonGrabMs) / 1000f;
-            if (dt > 0.05f && dt < 3f) {
-                float vx = ((best[0] + best[2]) / 2f - (prevPersonBox[0] + prevPersonBox[2]) / 2f) / dt;
-                float vy = ((best[1] + best[3]) / 2f - (prevPersonBox[1] + prevPersonBox[3]) / 2f) / dt;
-                vx = Math.max(-1.2f, Math.min(1.2f, vx));
-                vy = Math.max(-1.2f, Math.min(1.2f, vy));
-                if (Math.hypot(vx, vy) < 0.06f) { vx = 0f; vy = 0f; }
-                float age = Math.min(1.2f, Math.max(0f,
-                        (System.currentTimeMillis() - curGrabMs) / 1000f));
-                float sx = vx * age, sy = vy * age;
-                for (float[] b : persons) {
-                    b[0] = Math.max(0f, Math.min(1f, b[0] + sx));
-                    b[2] = Math.max(0f, Math.min(1f, b[2] + sx));
-                    b[1] = Math.max(0f, Math.min(1f, b[1] + sy));
-                    b[3] = Math.max(0f, Math.min(1f, b[3] + sy));
-                }
-            }
-        }
-        prevPersonBox = bestBefore;
-        prevPersonGrabMs = curGrabMs;
     }
 
     private static float[] largestBox(float[][] boxes) {
