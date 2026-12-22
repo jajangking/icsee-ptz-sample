@@ -26,7 +26,7 @@ cp "$ICSEE/native/arm64/lib/arm64-v8a/libFunSDK.so" \
 # Runtime + model deteksi AI di sisi HP (vendor di third_party/tflite/)
 cp "$ROOT/third_party/tflite/libtensorflowlite_jni.so" "$STAGE/lib/arm64-v8a/"
 mkdir -p "$STAGE/assets/models"
-cp "$ROOT/third_party/tflite/efficientdet_lite0.tflite" "$STAGE/assets/models/"
+cp "$ROOT/third_party/tflite/yolo11n-seg.tflite" "$STAGE/assets/models/"
 
 echo "== compile stub (hanya untuk javac/d8 --lib) =="
 find src/stub -name '*.java' > "$BUILD/stub.list"

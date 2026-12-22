@@ -134,12 +134,21 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private final ExecutorService aiExec = Executors.newSingleThreadExecutor();
     private volatile Interpreter aiInterp = null;
     private volatile boolean aiInterpFailed = false;
-    private volatile int aiInputSize = 320;
+    private volatile int aiInputSize = 640;
     private volatile String lastDetections = "";
-    private volatile float aiInScale = 0f;
-    private volatile int aiInZero = 0;
+    private volatile int aiOutProto = -1, aiOutBox = -1, aiOutCls = -1, aiOutCoeff = -1;
     private volatile float[] lastMotionBox = null;
     private volatile long lastMotionMs = 0;
+
+    // Stabilisasi deteksi orang antar-frame (anti kedip): kotak harus
+    // terdeteksi 2 frame berurutan di posisi berdekatan, koordinatnya
+    // dihaluskan (EMA), dan tetap ditampilkan 2,5 dtk setelah hilang.
+    private static class StableTrack {
+        float[] box;
+        long seenMs;
+        int hits;
+    }
+    private final ArrayList<StableTrack> stableTracks = new ArrayList<StableTrack>();
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
     private volatile long curGrabMs = 0;
     private float[] prevPersonBox = null;
@@ -750,6 +759,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         volatile float[][] personBoxes = new float[0][];
         volatile float[][] tvBoxes = new float[0][];
         volatile float[][] motionBoxes = new float[0][];
+        volatile Bitmap pendingMask = null;
+        private int maskTex = 0;
         volatile float[] zone = null; // [x1,y1,x2,y2] ternormalisasi
         volatile boolean zoneEdit = false;
         private int program = 0;
@@ -767,6 +778,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             super.onSurfaceCreated(gl, config);
             program = buildProgram();
             labelProgram = 0;
+            maskTex = 0;
             labelTextures.clear();
         }
 
@@ -819,6 +831,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (program == 0) program = buildProgram();
             if (program == 0) return;
             float[] z = zone;
+            drawPendingMask();
             if (z != null) drawZoneMask(z);
             drawBoxes(personBoxes, 0.25f, 1.0f, 0.45f, 1.0f);
             drawBoxes(tvBoxes, 0.85f, 0.5f, 1.0f, 1.0f);
@@ -945,6 +958,53 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             return ids[0];
         }
 
+        // Upload mask segmentasi terbaru (dari thread inferensi) lalu gambar
+        // sebagai quad layar penuh di bawah kotak/label.
+        private void drawPendingMask() {
+            Bitmap mb = pendingMask;
+            if (mb != null) {
+                pendingMask = null;
+                if (maskTex == 0) {
+                    int[] ids = new int[1];
+                    GLES20.glGenTextures(1, ids, 0);
+                    maskTex = ids[0];
+                }
+                GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
+                GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR);
+                GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, mb, 0);
+                mb.recycle();
+            }
+            if (maskTex == 0 || personBoxes.length == 0) return;
+            if (labelProgram == 0) labelProgram = buildLabelProgram();
+            if (labelProgram == 0) return;
+            float[] pos = {-1f, 1f, 1f, 1f, -1f, -1f, 1f, 1f, 1f, -1f, -1f, -1f};
+            float[] uv = {0f, 0f, 1f, 0f, 0f, 1f, 1f, 0f, 1f, 1f, 0f, 1f};
+            FloatBuffer pb = ByteBuffer.allocateDirect(pos.length * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            pb.put(pos); pb.position(0);
+            FloatBuffer ub = ByteBuffer.allocateDirect(uv.length * 4)
+                    .order(ByteOrder.nativeOrder()).asFloatBuffer();
+            ub.put(uv); ub.position(0);
+            GLES20.glEnable(GLES20.GL_BLEND);
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA);
+            GLES20.glUseProgram(labelProgram);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(labelProgram, "uTex"), 0);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, maskTex);
+            GLES20.glVertexAttribPointer(6, 2, GLES20.GL_FLOAT, false, 0, pb);
+            GLES20.glEnableVertexAttribArray(6);
+            GLES20.glVertexAttribPointer(7, 2, GLES20.GL_FLOAT, false, 0, ub);
+            GLES20.glEnableVertexAttribArray(7);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, 6);
+            GLES20.glDisableVertexAttribArray(6);
+            GLES20.glDisableVertexAttribArray(7);
+            GLES20.glUseProgram(0);
+            GLES20.glDisable(GLES20.GL_BLEND);
+        }
+
         private void drawLabels(float[][] boxes, String kind) {
             if (boxes == null || boxes.length == 0) return;
             if (labelProgram == 0) labelProgram = buildLabelProgram();
@@ -1062,7 +1122,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         synchronized (this) {
             if (aiInterp != null || aiInterpFailed) return aiInterp;
             try {
-                InputStream in = getAssets().open("models/efficientdet_lite0.tflite");
+                InputStream in = getAssets().open("models/yolo11n-seg.tflite");
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[65536];
                 int n;
@@ -1074,11 +1134,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 model.position(0);
                 aiInterp = new Interpreter(model, new Interpreter.Options().setNumThreads(2));
                 int[] inShape = aiInterp.getInputTensor(0).shape();
-                aiInputSize = inShape.length > 1 ? inShape[1] : 320;
-                try {
-                    aiInScale = aiInterp.getInputTensor(0).quantizationParams().getScale();
-                    aiInZero = aiInterp.getInputTensor(0).quantizationParams().getZeroPoint();
-                } catch (Throwable ignored) {
+                aiInputSize = inShape.length > 1 ? inShape[1] : 640;
+                // Petakan output YOLO11-seg berdasarkan bentuk tensor:
+                // proto [1,160,160,32], box [1,4,8400], cls [1,80,8400], coeff [1,32,8400]
+                for (int oi = 0; oi < aiInterp.getOutputTensorCount(); oi++) {
+                    int[] s = aiInterp.getOutputTensor(oi).shape();
+                    if (s.length == 4 && s[3] == 32) aiOutProto = oi;
+                    else if (s.length == 3 && s[1] == 4) aiOutBox = oi;
+                    else if (s.length == 3 && s[1] == 80) aiOutCls = oi;
+                    else if (s.length == 3 && s[1] == 32) aiOutCoeff = oi;
                 }
                 StringBuilder shapes = new StringBuilder();
                 for (int oi = 0; oi < aiInterp.getOutputTensorCount(); oi++) {
@@ -1101,7 +1165,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         try {
             bmp = BitmapFactory.decodeFile(path);
             if (bmp == null) return;
-            ArrayList<float[]> persons = runPersonModel(bmp);
+            ArrayList<float[]> persons = smoothPersons(runPersonModel(bmp));
             // Salin kotak mentah (sebelum prediksi) untuk tracking: memakai
             // kotak hasil prediksi sebagai target membuat loop umpan-balik.
             float[][] rawCopy = new float[persons.size()][];
@@ -1135,86 +1199,194 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
     }
 
-    private int quantize(int px255) {
-        float real = px255 / 255f * 2f - 1f;
-        int q = Math.round(real / aiInScale) + aiInZero;
-        if (q < 0) q = 0;
-        if (q > 255) q = 255;
-        return q;
+    private static float clamp01(float v) {
+        return Math.max(0f, Math.min(1f, v));
     }
 
+    private static float iou(float[] a, float[] b) {
+        float x1 = Math.max(a[2], b[2]), y1 = Math.max(a[3], b[3]);
+        float x2 = Math.min(a[4], b[4]), y2 = Math.min(a[5], b[5]);
+        float inter = Math.max(0f, x2 - x1) * Math.max(0f, y2 - y1);
+        float ua = (a[4] - a[2]) * (a[5] - a[3]) + (b[4] - b[2]) * (b[5] - b[3]) - inter;
+        return ua > 0 ? inter / ua : 0f;
+    }
+
+    // Stabilisasi antar-frame: cocokkan deteksi ke track terdekat,
+    // haluskan koordinat/skor (EMA), terbitkan hanya yang terkonfirmasi
+    // 2 frame (atau skor tinggi), dan pertahankan 2,5 dtk setelah hilang.
+    private ArrayList<float[]> smoothPersons(ArrayList<float[]> dets) {
+        long now = curGrabMs;
+        boolean[] used = new boolean[dets.size()];
+        for (StableTrack tr : stableTracks) {
+            int best = -1;
+            float bd = Float.MAX_VALUE;
+            for (int i = 0; i < dets.size(); i++) {
+                if (used[i]) continue;
+                float d = centerDist(dets.get(i), tr.box);
+                if (d < bd) { bd = d; best = i; }
+            }
+            if (best >= 0 && bd < 0.25f) {
+                used[best] = true;
+                float[] d = dets.get(best);
+                for (int k = 0; k < 4; k++) tr.box[k] = 0.5f * tr.box[k] + 0.5f * d[k];
+                tr.box[4] = 0.5f * tr.box[4] + 0.5f * d[4];
+                tr.hits++;
+                tr.seenMs = now;
+            }
+        }
+        for (int i = 0; i < dets.size(); i++) {
+            if (used[i]) continue;
+            StableTrack tr = new StableTrack();
+            tr.box = dets.get(i).clone();
+            tr.seenMs = now;
+            tr.hits = 1;
+            stableTracks.add(tr);
+        }
+        ArrayList<float[]> out = new ArrayList<float[]>();
+        java.util.Iterator<StableTrack> it = stableTracks.iterator();
+        while (it.hasNext()) {
+            StableTrack tr = it.next();
+            if (now - tr.seenMs > 2500) {
+                it.remove();
+                continue;
+            }
+            if (tr.hits >= 2 || tr.box[4] >= 0.6f) out.add(tr.box.clone());
+        }
+        return out;
+    }
+
+    // YOLO11n-seg (logical, format Ultralytics): output box/cls/coeff
+    // bentuk [1,C,8400] (sudah ter-decode DFL+sigmoid di graph, box format
+    // xywh ternormalisasi kanvas letterbox) + proto [1,160,160,32].
+    // Di sini: letterbox 640, argmax kelas, NMS, un-letterbox, lalu mask
+    // orang terbaik direkonstruksi dari proto x koefisien untuk overlay.
     private ArrayList<float[]> runPersonModel(Bitmap bmp) {
         ArrayList<float[]> out = new ArrayList<float[]>();
         Interpreter interp = ensureInterp();
-        if (interp == null) return out;
+        if (interp == null || aiOutBox < 0 || aiOutCls < 0) return out;
         try {
-            int inSize = aiInputSize;
-            Bitmap scaled = Bitmap.createScaledBitmap(bmp, inSize, inSize, true);
-            int[] px = new int[inSize * inSize];
-            scaled.getPixels(px, 0, inSize, 0, 0, inSize, inSize);
-            if (scaled != bmp) scaled.recycle();
-            ByteBuffer input = ByteBuffer.allocateDirect(inSize * inSize * 3);
+            final int S = aiInputSize;
+            float scaleF = Math.min((float) S / bmp.getWidth(), (float) S / bmp.getHeight());
+            int nw = Math.round(bmp.getWidth() * scaleF);
+            int nh = Math.round(bmp.getHeight() * scaleF);
+            int padX = (S - nw) / 2, padY = (S - nh) / 2;
+            Bitmap resized = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+            Bitmap canvasBmp = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888);
+            Canvas cv = new Canvas(canvasBmp);
+            cv.drawColor(Color.rgb(114, 114, 114));
+            cv.drawBitmap(resized, padX, padY, null);
+            if (resized != bmp) resized.recycle();
+            int[] px = new int[S * S];
+            canvasBmp.getPixels(px, 0, S, 0, 0, S, S);
+            canvasBmp.recycle();
+            ByteBuffer input = ByteBuffer.allocateDirect(S * S * 3);
             input.order(ByteOrder.nativeOrder());
-            // Model int8 EfficientDet: input ternormalisasi [-1,1] lalu
-            // dikuantisasi dengan scale/zeroPoint tensor (terbaca saat load).
-            // Fallback byte mentah bila parameter tidak terbaca.
             for (int p : px) {
-                int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
-                if (aiInScale > 0) {
-                    input.put((byte) quantize(r));
-                    input.put((byte) quantize(g));
-                    input.put((byte) quantize(b));
-                } else {
-                    input.put((byte) r);
-                    input.put((byte) g);
-                    input.put((byte) b);
-                }
+                input.put((byte) ((p >> 16) & 0xFF));
+                input.put((byte) ((p >> 8) & 0xFF));
+                input.put((byte) (p & 0xFF));
             }
             input.position(0);
-            int maxDet = 25;
-            try {
-                int[] bs = interp.getOutputTensor(0).shape();
-                if (bs.length > 1) maxDet = bs[1];
-            } catch (Throwable ignored) {
-            }
-            float[][][] boxes = new float[1][maxDet][4];
-            float[][] classes = new float[1][maxDet];
-            float[][] scores = new float[1][maxDet];
-            float[] num = new float[1]; // tensor outputnya ber-shape [1], bukan [1][1]
+
+            int[] boxShape = interp.getOutputTensor(aiOutBox).shape();
+            int nAnchors = boxShape[2];
+            byte[][][] boxesB = new byte[1][4][nAnchors];
+            byte[][][] clsB = new byte[1][80][nAnchors];
+            byte[][][] coeffB = new byte[1][32][nAnchors];
+            int[] protoShape = interp.getOutputTensor(aiOutProto).shape();
+            byte[][][][] protoB = new byte[1][protoShape[1]][protoShape[2]][32];
             Map<Integer, Object> outputs = new HashMap<Integer, Object>();
-            outputs.put(0, boxes);
-            outputs.put(1, classes);
-            outputs.put(2, scores);
-            outputs.put(3, num);
+            outputs.put(aiOutBox, boxesB);
+            outputs.put(aiOutCls, clsB);
+            outputs.put(aiOutCoeff, coeffB);
+            outputs.put(aiOutProto, protoB);
             synchronized (interp) {
                 interp.runForMultipleInputsOutputs(new Object[]{input}, outputs);
             }
-            int count = Math.min((int) num[0], maxDet);
-            ArrayList<float[]> tvs = new ArrayList<float[]>();
-            StringBuilder allDet = new StringBuilder();
-            for (int i = 0; i < count; i++) {
-                float sc = scores[0][i];
-                int cls = (int) classes[0][i];
-                if (sc >= 0.25f) {
-                    if (allDet.length() > 0) allDet.append(' ');
-                    allDet.append(cls).append(':').append(String.format("%.2f", sc));
+            float boxScale = interp.getOutputTensor(aiOutBox).quantizationParams().getScale();
+            int boxZero = interp.getOutputTensor(aiOutBox).quantizationParams().getZeroPoint();
+            float clsScale = interp.getOutputTensor(aiOutCls).quantizationParams().getScale();
+            int clsZero = interp.getOutputTensor(aiOutCls).quantizationParams().getZeroPoint();
+            float cfScale = interp.getOutputTensor(aiOutCoeff).quantizationParams().getScale();
+            int cfZero = interp.getOutputTensor(aiOutCoeff).quantizationParams().getZeroPoint();
+            float prScale = interp.getOutputTensor(aiOutProto).quantizationParams().getScale();
+            int prZero = interp.getOutputTensor(aiOutProto).quantizationParams().getZeroPoint();
+
+            // Kandidat: [score, cls, x1,y1,x2,y2 (kanvas), anchorIdx]
+            ArrayList<float[]> cand = new ArrayList<float[]>();
+            ArrayList<float[]> allScored = new ArrayList<float[]>();
+            for (int i = 0; i < nAnchors; i++) {
+                int bestCls = -1;
+                float bestSc = -1f;
+                for (int c = 0; c < 80; c++) {
+                    float v = (clsB[0][c][i] - clsZero) * clsScale;
+                    if (v > bestSc) { bestSc = v; bestCls = c; }
                 }
-                // EfficientDet-Lite0: labelmap tanpa prefix latar, person = 0, tv = 71.
-                // Threshold orang diturunkan ke 0.30: skor model di scene IR
-                // malam memang rendah (0.2-0.4 untuk orang sungguhan).
-                boolean isPerson = cls == 0 && sc >= 0.30f;
-                boolean isTv = cls == 71 && sc >= 0.45f;
-                if (!isPerson && !isTv) continue;
-                float top = boxes[0][i][0], left = boxes[0][i][1];
-                float bottom = boxes[0][i][2], right = boxes[0][i][3];
-                float cx = (left + right) / 2f, cy = (top + bottom) / 2f;
-                if (!insideZone(cx, cy)) continue;
-                if (isPerson) out.add(new float[]{left, top, right, bottom, sc});
-                else tvs.add(new float[]{left, top, right, bottom, sc});
+                if (bestSc < 0.25f) continue;
+                allScored.add(new float[]{bestSc, bestCls});
+                if (bestCls == 0 && bestSc >= 0.35f) {
+                    float cx = (boxesB[0][0][i] - boxZero) * boxScale;
+                    float cy = (boxesB[0][1][i] - boxZero) * boxScale;
+                    float w = (boxesB[0][2][i] - boxZero) * boxScale;
+                    float h = (boxesB[0][3][i] - boxZero) * boxScale;
+                    cand.add(new float[]{bestSc, bestCls, cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, i});
+                }
+            }
+            allScored.sort((a, b) -> Float.compare(b[0], a[0]));
+            StringBuilder allDet = new StringBuilder();
+            for (int i = 0; i < Math.min(8, allScored.size()); i++) {
+                if (i > 0) allDet.append(' ');
+                allDet.append((int) allScored.get(i)[1]).append(':')
+                        .append(String.format("%.2f", allScored.get(i)[0]));
             }
             lastDetections = allDet.toString();
+
+            cand.sort((a, b) -> Float.compare(b[0], a[0]));
+            ArrayList<float[]> kept = new ArrayList<float[]>();
+            for (float[] cd : cand) {
+                boolean overlap = false;
+                for (float[] k : kept) {
+                    if (iou(cd, k) > 0.45f) { overlap = true; break; }
+                }
+                if (!overlap) kept.add(cd);
+            }
+            float[] bestCoeff = null;
+            for (float[] cd : kept) {
+                float x1 = clamp01(((cd[2] * S) - padX) / nw);
+                float y1 = clamp01(((cd[3] * S) - padY) / nh);
+                float x2 = clamp01(((cd[4] * S) - padX) / nw);
+                float y2 = clamp01(((cd[5] * S) - padY) / nh);
+                float cx = (x1 + x2) / 2f, cy = (y1 + y2) / 2f;
+                if (!insideZone(cx, cy)) continue;
+                if (bestCoeff == null && surfaceView instanceof AiOverlayView) {
+                    int anchor = (int) cd[6];
+                    bestCoeff = new float[32];
+                    for (int k = 0; k < 32; k++) {
+                        bestCoeff[k] = (coeffB[0][k][anchor] - cfZero) * cfScale;
+                    }
+                }
+                out.add(new float[]{x1, y1, x2, y2, cd[0]});
+            }
+            // Mask orang terbaik -> bitmap proto untuk overlay GL.
+            if (bestCoeff != null && surfaceView instanceof AiOverlayView) {
+                int pw = protoShape[1], ph = protoShape[2];
+                int[] mpix = new int[pw * ph];
+                for (int y = 0; y < ph; y++) {
+                    for (int x = 0; x < pw; x++) {
+                        float sum = 0f;
+                        for (int k = 0; k < 32; k++) {
+                            sum += (protoB[0][y][x][k] - prZero) * prScale * bestCoeff[k];
+                        }
+                        float m = 1f / (1f + (float) Math.exp(-sum));
+                        int a = Math.max(0, Math.min(200, Math.round(m * 200)));
+                        mpix[y * pw + x] = (a << 24) | (80 << 16) | (255 << 8) | 140;
+                    }
+                }
+                ((AiOverlayView) surfaceView).pendingMask =
+                        Bitmap.createBitmap(mpix, pw, ph, Bitmap.Config.ARGB_8888);
+            }
             if (surfaceView instanceof AiOverlayView) {
-                ((AiOverlayView) surfaceView).tvBoxes = tvs.toArray(new float[0][]);
+                ((AiOverlayView) surfaceView).tvBoxes = new float[0][];
             }
         } catch (Throwable th) {
             log("AI person model error: " + th);
