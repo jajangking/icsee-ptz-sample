@@ -1226,11 +1226,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             scaled.getPixels(px, 0, S, 0, 0, S, S);
             if (scaled != bmp) scaled.recycle();
             float[] data = new float[S * S * 3];
+            // WAJIB planar NCHW (semua piksel R, lalu G, lalu B) — model
+            // ONNX ini bukan NHWC seperti TFLite sebelumnya; interleaved
+            // membuat model membaca gambar acak (tidak ada deteksi).
             for (int i = 0; i < px.length; i++) {
                 int p = px[i];
-                data[i * 3] = ((p >> 16) & 0xFF) / 255f;
-                data[i * 3 + 1] = ((p >> 8) & 0xFF) / 255f;
-                data[i * 3 + 2] = (p & 0xFF) / 255f;
+                data[i] = ((p >> 16) & 0xFF) / 255f;
+                data[S * S + i] = ((p >> 8) & 0xFF) / 255f;
+                data[2 * S * S + i] = (p & 0xFF) / 255f;
             }
             OnnxTensor input = OnnxTensor.createTensor(aiEnv,
                     java.nio.FloatBuffer.wrap(data), new long[]{1, 3, S, S});
