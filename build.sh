@@ -17,7 +17,8 @@ mkdir -p "$BUILD/stub-classes" "$BUILD/sample-classes" "$BUILD/dex" \
          "$STAGE/assets" "$STAGE/lib/arm64-v8a"
 
 echo "== assets + libs dari iCSee =="
-unzip -qo "$ICSEE/apk/base.apk" 'assets/language/*' 'assets/key/*' 'assets/banner_res/*' -d "$BUILD/assets_extract"
+unzip -qo "$ICSEE/apk/base.apk" 'assets/language/*' 'assets/key/*' -d "$BUILD/assets_extract"
+unzip -qo "$ICSEE/apk/base.apk" 'assets/banner_res/*' -d "$BUILD/assets_extract" || echo "(banner_res tidak ada di base.apk ini, dilewati)"
 cp -r "$BUILD/assets_extract/assets/"* "$STAGE/assets/"
 cp "$ICSEE/native/arm64/lib/arm64-v8a/libFunSDK.so" \
    "$ICSEE/native/arm64/lib/arm64-v8a/libvrsoft.so" \
