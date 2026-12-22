@@ -145,6 +145,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile int aiOutProto = -1, aiOutBox = -1, aiOutCls = -1, aiOutCoeff = -1;
     private volatile float[] lastMotionBox = null;
     private volatile long lastMotionMs = 0;
+    private long lastBoxLogMs = 0;
     private float[] prevShiftGray = null;
     private long prevShiftGrabMs = 0;
     private float camVelX = 0f, camVelY = 0f; // ternormalisasi/detik (EMA)
@@ -1163,6 +1164,16 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 ovp.camVelX = camVelX;
                 ovp.camVelY = camVelY;
             }
+            long nowBoxLog = System.currentTimeMillis();
+            if (nowBoxLog - lastBoxLogMs > 1000) {
+                lastBoxLogMs = nowBoxLog;
+                StringBuilder sb = new StringBuilder("BOX n=" + persons.size()
+                        + " camVel=" + String.format("%.3f,%.3f", camVelX, camVelY));
+                for (float[] b : persons) {
+                    sb.append(String.format(" [%.3f,%.3f,%.3f,%.3f@%.2f]", b[0], b[1], b[2], b[3], b[4]));
+                }
+                log(sb.toString());
+            }
             if (motionEnabled) {
                 runMotionDiff(bmp);
             } else if (surfaceView instanceof AiOverlayView) {
@@ -1262,7 +1273,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 float dist = (float) Math.hypot(dcx - pcx, dcy - pcy);
                 if (dist < bd) { bd = dist; best = i; }
             }
-            if (best >= 0 && bd < 0.30f) {
+            if (best >= 0 && bd < (highStage ? 0.30f : 0.35f)) {
                 used[best] = true;
                 float[] d = dets.get(best);
                 float prevCx = (tr.box[0] + tr.box[2]) / 2f;
@@ -1270,11 +1281,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 // Adaptif: objek diam dihaluskan kuat (anti jitter),
                 // objek bergerak tetap responsif.
                 float spd = (float) Math.hypot(tr.velX, tr.velY);
-                float alpha = highStage ? (spd < 0.05f ? 0.18f : 0.5f)
-                                        : (spd < 0.05f ? 0.12f : 0.3f);
+                float alpha = highStage ? (spd < 0.08f ? 0.10f : 0.5f)
+                                        : (spd < 0.08f ? 0.08f : 0.3f);
                 float ncx = (d[0] + d[2]) / 2f, ncy = (d[1] + d[3]) / 2f;
-                // Deadband: geseran pusat <1% frame dianggap tidak bergerak.
-                if (Math.hypot(ncx - prevCx, ncy - prevCy) >= 0.01f) {
+                float cdist = (float) Math.hypot(ncx - prevCx, ncy - prevCy);
+                // Diam: bekukan koordinat bila pusat praktis tidak bergerak
+                // (sisa pergeseran hanya jitter deteksi; ambang kecepatan
+                // dilonggarkan karena estimasi kecepatan sendiri berisik).
+                boolean frozen = spd < 0.08f && cdist < 0.06f;
+                if (!frozen && cdist >= 0.01f) {
                     for (int k = 0; k < 4; k++) tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
                 }
                 tr.box[4] = (1 - alpha) * tr.box[4] + alpha * d[4];
@@ -1283,8 +1298,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 if (dtSec > 0.05f) {
                     float nvx = ((d[0] + d[2]) / 2f - prevCx) / dtSec;
                     float nvy = ((d[1] + d[3]) / 2f - prevCy) / dtSec;
-                    tr.velX = 0.5f * tr.velX + 0.5f * clampVel(nvx);
-                    tr.velY = 0.5f * tr.velY + 0.5f * clampVel(nvy);
+                    tr.velX = 0.7f * tr.velX + 0.3f * clampVel(nvx);
+                    tr.velY = 0.7f * tr.velY + 0.3f * clampVel(nvy);
                 }
             }
         }
@@ -1462,8 +1477,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (prevShiftGray != null && curGrabMs > prevShiftGrabMs) {
             float[] sh = estimateGlobalShift(prevShiftGray, gray);
             float dt = (curGrabMs - prevShiftGrabMs) / 1000f;
-            if (Math.abs(sh[0]) <= 2 && Math.abs(sh[1]) <= 2) {
-                // Deadband: geseran <=1 langkah grid = noise pengukuran.
+            if (Math.abs(sh[0]) <= 4 && Math.abs(sh[1]) <= 4) {
+                // Deadband: geseran <=2 langkah grid = noise pengukuran.
                 camVelX *= 0.7f;
                 camVelY *= 0.7f;
             } else if (dt > 0.05f && dt < 3f) {
@@ -1581,7 +1596,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 float vy = ((best[1] + best[3]) / 2f - (prevPersonBox[1] + prevPersonBox[3]) / 2f) / dt;
                 vx = Math.max(-1.2f, Math.min(1.2f, vx));
                 vy = Math.max(-1.2f, Math.min(1.2f, vy));
-                if (Math.hypot(vx, vy) < 0.03f) { vx = 0f; vy = 0f; }
+                if (Math.hypot(vx, vy) < 0.06f) { vx = 0f; vy = 0f; }
                 float age = Math.min(1.2f, Math.max(0f,
                         (System.currentTimeMillis() - curGrabMs) / 1000f));
                 float sx = vx * age, sy = vy * age;
