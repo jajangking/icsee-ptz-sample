@@ -145,6 +145,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile int aiOutProto = -1, aiOutBox = -1, aiOutCls = -1, aiOutCoeff = -1;
     private volatile float[] lastMotionBox = null;
     private volatile long lastMotionMs = 0;
+    private float[] prevShiftGray = null;
+    private long prevShiftGrabMs = 0;
+    private float camVelX = 0f, camVelY = 0f; // ternormalisasi/detik (EMA)
 
     // Stabilisasi deteksi orang antar-frame (anti kedip): kotak harus
     // terdeteksi 2 frame berurutan di posisi berdekatan, koordinatnya
@@ -767,6 +770,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         volatile float[][] personBoxes = new float[0][];
         volatile float[][] tvBoxes = new float[0][];
         volatile float[][] motionBoxes = new float[0][];
+        volatile float camVelX = 0f, camVelY = 0f; // kecepatan semu kamera (norm/dtk)
+        volatile long boxGrabMs = 0;
         volatile float[] zone = null; // [x1,y1,x2,y2] ternormalisasi
         volatile boolean zoneEdit = false;
         private int program = 0;
@@ -837,13 +842,26 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (program == 0) return;
             float[] z = zone;
             if (z != null) drawZoneMask(z);
-            drawBoxes(personBoxes, 0.25f, 1.0f, 0.45f, 1.0f);
-            drawBoxes(tvBoxes, 0.85f, 0.5f, 1.0f, 1.0f);
-            drawBoxes(motionBoxes, 1.0f, 0.6f, 0.15f, 1.0f);
+            // Kompensasi gerakan kamera: kotak digeser mengikuti konten
+            // sejak snapshot-nya diambil, jadi tetap menempel ke orangnya
+            // selama PTZ bergerak (bukan membeku di koordinat lama).
+            float sx = 0f, sy = 0f;
+            if (boxGrabMs > 0) {
+                float age = Math.min(1.5f, Math.max(0f,
+                        (System.currentTimeMillis() - boxGrabMs) / 1000f));
+                sx = Math.max(-0.35f, Math.min(0.35f, camVelX * age));
+                sy = Math.max(-0.35f, Math.min(0.35f, camVelY * age));
+            }
+            float[][] pB = shifted(personBoxes, sx, sy);
+            float[][] tB = shifted(tvBoxes, sx, sy);
+            float[][] mB = shifted(motionBoxes, sx, sy);
+            drawBoxes(pB, 0.25f, 1.0f, 0.45f, 1.0f);
+            drawBoxes(tB, 0.85f, 0.5f, 1.0f, 1.0f);
+            drawBoxes(mB, 1.0f, 0.6f, 0.15f, 1.0f);
             if (z != null) drawBoxes(new float[][]{z}, 0.3f, 0.6f, 1.0f, 1.0f);
-            drawLabels(personBoxes, "orang");
-            drawLabels(tvBoxes, "TV");
-            drawLabels(motionBoxes, "gerak");
+            drawLabels(pB, "orang");
+            drawLabels(tB, "TV");
+            drawLabels(mB, "gerak");
         }
 
         private float gx(float nx) { return nx * 2f - 1f; }
@@ -960,6 +978,20 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             bmp.recycle();
             labelTextures.put(text, ids[0]);
             return ids[0];
+        }
+
+        private float[][] shifted(float[][] boxes, float sx, float sy) {
+            if ((sx == 0f && sy == 0f) || boxes == null || boxes.length == 0) return boxes;
+            float[][] out = new float[boxes.length][];
+            for (int i = 0; i < boxes.length; i++) {
+                float[] b = boxes[i].clone();
+                if (b.length >= 4) {
+                    b[0] += sx; b[2] += sx;
+                    b[1] += sy; b[3] += sy;
+                }
+                out[i] = b;
+            }
+            return out;
         }
 
         private void drawLabels(float[][] boxes, String kind) {
@@ -1113,10 +1145,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         try {
             bmp = BitmapFactory.decodeFile(path);
             if (bmp == null) return;
-            // Snapshot yang diambil saat kamera sedang bergerak hasilnya
-            // meleset dari tampilan live: buang frame itu, pertahankan
-            // kotak terakhir sampai frame diam berikutnya tiba.
-            if (curGrabMs >= lastPtzStartMs && curGrabMs < lastPtzEndMs + 150) return;
+            // Estimasi geseran global kamera antar-snapshot (untuk
+            // kompensasi kotak selama PTZ bergerak, lihat AiOverlayView).
+            updateCamVelocity(bmp);
             ArrayList<float[]> persons = smoothPersons(runPersonModel(bmp));
             // Salin kotak mentah (sebelum prediksi) untuk tracking: memakai
             // kotak hasil prediksi sebagai target membuat loop umpan-balik.
@@ -1125,8 +1156,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             lastRawPersons = rawCopy;
             predictPersons(persons);
             if (surfaceView instanceof AiOverlayView) {
-                ((AiOverlayView) surfaceView).personBoxes =
-                        persons.toArray(new float[0][]);
+                AiOverlayView ovp = (AiOverlayView) surfaceView;
+                ovp.personBoxes = persons.toArray(new float[0][]);
+                ovp.boxGrabMs = curGrabMs;
+                ovp.camVelX = camVelX;
+                ovp.camVelY = camVelY;
             }
             if (motionEnabled) {
                 runMotionDiff(bmp);
@@ -1311,6 +1345,77 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         byte[] arr = new byte[bb.remaining()];
         bb.get(arr);
         return arr;
+    }
+
+    private float[] smallGray(Bitmap bmp) {
+        final int MW = 160, MH = 90;
+        Bitmap small = Bitmap.createScaledBitmap(bmp, MW, MH, true);
+        int[] px = new int[MW * MH];
+        small.getPixels(px, 0, MW, 0, 0, MW, MH);
+        if (small != bmp) small.recycle();
+        float[] gray = new float[MW * MH];
+        for (int i = 0; i < px.length; i++) {
+            int p = px[i];
+            gray[i] = 0.299f * ((p >> 16) & 0xFF) + 0.587f * ((p >> 8) & 0xFF) + 0.114f * (p & 0xFF);
+        }
+        return gray;
+    }
+
+    // Estimasi pergeseran global isi frame (akibat gerakan kamera)
+    // antar dua snapshot abu 160x90 via pencarian SAD kasar.
+    // Mengembalikan {dx, dy} dalam piksel grid kecil (konten bergeser
+    // ke kanan dx, ke bawah dy dari frame sebelumnya ke frame ini).
+    private float[] estimateGlobalShift(float[] prev, float[] cur) {
+        final int MW = 160, MH = 90, R = 20, STEP = 2;
+        float bestErr = Float.MAX_VALUE;
+        int bestDx = 0, bestDy = 0;
+        for (int dy = -R; dy <= R; dy += STEP) {
+            for (int dx = -R; dx <= R; dx += STEP) {
+                float sum = 0;
+                int cnt = 0;
+                for (int y = 8; y < MH - 8; y += 2) {
+                    int cy = y + dy;
+                    if (cy < 0 || cy >= MH) continue;
+                    for (int x = 8; x < MW - 8; x += 2) {
+                        int cx = x + dx;
+                        if (cx < 0 || cx >= MW) continue;
+                        sum += Math.abs(cur[cy * MW + cx] - prev[y * MW + x]);
+                        cnt++;
+                    }
+                }
+                if (cnt > 0) {
+                    float mean = sum / cnt;
+                    if (mean < bestErr) { bestErr = mean; bestDx = dx; bestDy = dy; }
+                }
+            }
+        }
+        return new float[]{bestDx, bestDy};
+    }
+
+    // Perbarui kecepatan semu kamera (EMA) dari geseran antar-snapshot.
+    // Dipakai AiOverlayView untuk menggeser kotak mengikuti gerakan
+    // kamera sejak snapshot kotak itu diambil (kompensasi pan).
+    private void updateCamVelocity(Bitmap bmp) {
+        float[] gray = smallGray(bmp);
+        if (prevShiftGray != null && curGrabMs > prevShiftGrabMs) {
+            float[] sh = estimateGlobalShift(prevShiftGray, gray);
+            float dt = (curGrabMs - prevShiftGrabMs) / 1000f;
+            if (dt > 0.05f && dt < 3f) {
+                float vx = (sh[0] / 160f) / dt;
+                float vy = (sh[1] / 90f) / dt;
+                camVelX = 0.6f * camVelX + 0.4f * vx;
+                camVelY = 0.6f * camVelY + 0.4f * vy;
+            }
+        } else {
+            camVelX = 0f;
+            camVelY = 0f;
+        }
+        prevShiftGray = gray;
+        prevShiftGrabMs = curGrabMs;
+        if (surfaceView instanceof AiOverlayView) {
+            ((AiOverlayView) surfaceView).camVelX = camVelX;
+            ((AiOverlayView) surfaceView).camVelY = camVelY;
+        }
     }
 
     // Deteksi gerak frame-diff: menangkap bayi merangkak/berguling yang
