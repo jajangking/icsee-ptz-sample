@@ -1032,7 +1032,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             float[][][] boxes = new float[1][maxDet][4];
             float[][] classes = new float[1][maxDet];
             float[][] scores = new float[1][maxDet];
-            float[][] num = new float[1][1];
+            float[] num = new float[1]; // tensor outputnya ber-shape [1], bukan [1][1]
             Map<Integer, Object> outputs = new HashMap<Integer, Object>();
             outputs.put(0, boxes);
             outputs.put(1, classes);
@@ -1041,7 +1041,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             synchronized (interp) {
                 interp.runForMultipleInputsOutputs(new Object[]{input}, outputs);
             }
-            int count = Math.min((int) num[0][0], maxDet);
+            int count = Math.min((int) num[0], maxDet);
             ArrayList<float[]> tvs = new ArrayList<float[]>();
             StringBuilder allDet = new StringBuilder();
             for (int i = 0; i < count; i++) {
