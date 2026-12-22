@@ -143,6 +143,29 @@ kamera.
    sejati — butuh verifikasi RTSP/ONVIF kamera; akses jarak
    jauh lewat VPN (Tailscale), bukan expose port.
 
+## 8. Fine-tune YOLO11n-bayi v1 (dikerjakan, Desember 2026)
+
+Dipilih user langsung fine-tune (bukan generik saja). Dataset lokal
+di host (tidak di-commit ke repo karena berisi frame ruangan):
+64 frame dari snapshot kamera ini sendiri (150 frame ditarik,
+disubsample) + 12 frame video bayi + 2 frame scene, pre-label
+YOLO11n generik lalu dikoreksi manual per frame (buang box
+boneka/tirai/foto, tambah bayi yang lolos, pecah box gabungan):
+83 box `person`, 9 frame kosong sebagai negatif.
+
+Training: YOLO11n pretrained, imgsz 512, freeze backbone 10 layer,
+batch 8, CPU. Early stopping epoch 37, best epoch 22.
+Val held-out (10 frame, 9 instance): P 0,742 / R 1,0 /
+mAP50 0,935 / mAP50-95 0,732. Export ONNX 640 (opset 12),
+output 1 kelas `[1,5,8400]`, letterbox di aplikasi.
+
+Di HP (Dimensity 700, ORT 4 thread, FP32 @640): inferensi
+103–143 ms. Skor bayi di perangkat: berdiri 0,83–0,89,
+merangkak 0,63 (bandingkan NanoDet lama 0,4–0,5);
+boneka sepeda/tirai/foto tidak lagi mencapai ambang tampil.
+Sisa masalah v1: kadang muncul box gabungan dua orang
+(umumnya tertahan dedupe/containment di publish).
+
 ## Sumber
 
 - Ultralytics YOLO11 docs & benchmarks —

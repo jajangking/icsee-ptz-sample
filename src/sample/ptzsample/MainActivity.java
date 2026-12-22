@@ -1155,7 +1155,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         synchronized (this) {
             if (aiSession != null || aiFailed) return aiSession;
             try {
-                InputStream in = getAssets().open("models/nanodet_plus_m_416.onnx");
+                InputStream in = getAssets().open("models/yolo11_bayi.onnx");
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[65536];
                 int n;
@@ -1174,7 +1174,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     else if (shape.length > 1 && shape[1] > 0) aiInputSize = (int) shape[1];
                 } catch (Throwable ignored) {
                 }
-                log("AI: model NanoDet-Plus dimuat (" + bytes.length + " byte) input=" + aiInputSize);
+                log("AI: model YOLO11-bayi dimuat (" + bytes.length + " byte) input=" + aiInputSize);
             } catch (Throwable th) {
                 aiFailed = true;
                 log("AI: gagal memuat model (" + th + ")");
@@ -1308,6 +1308,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             boolean dup = false;
             for (float[] k : out) {
                 if (boxIou(tr.box, k) > 0.4f) { dup = true; break; }
+                // Box parsial di dalam box utuh orang yang sama (mis.
+                // badan-atas bayi di dalam box full-body): IoU-nya kecil
+                // (~0.26) tetapi pusatnya di dalam box besar dan areanya
+                // jauh lebih kecil -> anggap duplikat.
+                float tcx = (tr.box[0] + tr.box[2]) / 2f, tcy = (tr.box[1] + tr.box[3]) / 2f;
+                float tArea = Math.max(0f, tr.box[2] - tr.box[0]) * Math.max(0f, tr.box[3] - tr.box[1]);
+                float kArea = Math.max(0f, k[2] - k[0]) * Math.max(0f, k[3] - k[1]);
+                if (tcx >= k[0] && tcx <= k[2] && tcy >= k[1] && tcy <= k[3]
+                        && kArea > 0 && tArea < 0.65f * kArea) { dup = true; break; }
             }
             if (!dup) {
                 // Coast: majukan kotak mengikuti kecepatan track selama
@@ -1390,28 +1399,38 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         return ua > 0 ? inter / ua : 0f;
     }
 
-    // YOLO11n-seg (logical, format Ultralytics): output box/cls/coeff
-    // bentuk [1,C,8400] (sudah ter-decode DFL+sigmoid di graph, box format
-    // xywh ternormalisasi kanvas letterbox) + proto [1,160,160,32].
-    // Di sini: letterbox 640, argmax kelas, NMS, un-letterbox, lalu mask
-    // orang terbaik direkonstruksi dari proto x koefisien untuk overlay.
-    // NanoDet-Plus-m 416 via ONNX Runtime: model sudah ter-decode di graph
-    // (output boxes/scores/class_idx per anchor). Preprocess: stretch
-    // resize ke 416, RGB /255, NCHW float (terverifikasi di host).
+    // YOLO11n fine-tune (kelas tunggal "person") via ONNX Runtime.
+    // Latar belakang: lihat docs/AI-RESEARCH.md + dataset frame kamera
+    // sendiri (bayi berbagai pose + hard-negative tirai/boneka/foto).
+    // Preprocess WAJIB letterbox (jaga aspek rasio, pad abu 114) —
+    // berbeda dengan NanoDet lama yang stretch 416.
+    // Output export Ultralytics 1 kelas: [1,5,8400] (cx,cy,w,h,score)
+    // dalam koordinat piksel kanvas letterbox; di sini di-un-letterbox
+    // ke koordinat frame ternormalisasi, lalu NMS IoU 0.45.
+    private long lastInferLogMs = 0;
+
     private ArrayList<float[]> runPersonModel(Bitmap bmp) {
         ArrayList<float[]> out = new ArrayList<float[]>();
         OrtSession session = ensureSession();
         if (session == null) return out;
         try {
             final int S = aiInputSize;
-            Bitmap scaled = Bitmap.createScaledBitmap(bmp, S, S, true);
-            int[] px = new int[S * S];
-            scaled.getPixels(px, 0, S, 0, 0, S, S);
+            int bw = bmp.getWidth(), bh = bmp.getHeight();
+            float scale = (float) S / Math.max(bw, bh);
+            int nw = Math.max(1, Math.round(bw * scale));
+            int nh = Math.max(1, Math.round(bh * scale));
+            int padX = (S - nw) / 2, padY = (S - nh) / 2;
+            Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+            Bitmap canvas = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888);
+            canvas.eraseColor(0xFF727272); // pad abu 114 seperti training
+            Canvas cv = new Canvas(canvas);
+            cv.drawBitmap(scaled, padX, padY, null);
             if (scaled != bmp) scaled.recycle();
+            int[] px = new int[S * S];
+            canvas.getPixels(px, 0, S, 0, 0, S, S);
+            canvas.recycle();
             float[] data = new float[S * S * 3];
-            // WAJIB planar NCHW (semua piksel R, lalu G, lalu B) — model
-            // ONNX ini bukan NHWC seperti TFLite sebelumnya; interleaved
-            // membuat model membaca gambar acak (tidak ada deteksi).
+            // Planar NCHW RGB/255.
             for (int i = 0; i < px.length; i++) {
                 int p = px[i];
                 data[i] = ((p >> 16) & 0xFF) / 255f;
@@ -1422,35 +1441,47 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     java.nio.FloatBuffer.wrap(data), new long[]{1, 3, S, S});
             OrtSession.Result result = null;
             try {
+                String inName = session.getInputInfo().keySet().iterator().next();
+                long inferT0 = System.currentTimeMillis();
                 synchronized (session) {
-                    result = session.run(Collections.singletonMap("image", input));
+                    result = session.run(Collections.singletonMap(inName, input));
                 }
-                float[] boxes = tensorFloats(result, "boxes");
-                float[] scores = tensorFloats(result, "scores");
-                byte[] classRaw = tensorBytes(result, "class_idx");
-                int count = Math.min(scores.length, Math.min(boxes.length / 4, classRaw.length));
+                long inferMs = System.currentTimeMillis() - inferT0;
+                // Output pertama: [1, C, N]. Model 1 kelas: C=5.
+                OnnxTensor ot = (OnnxTensor) result.get(0);
+                java.nio.FloatBuffer fb = ot.getFloatBuffer();
+                float[] o = new float[fb.remaining()];
+                fb.get(o);
+                int channels = 5;
+                if (o.length % 5 != 0 && o.length % 84 == 0) channels = 84;
+                int nAnch = o.length / channels;
                 ArrayList<float[]> cand = new ArrayList<float[]>();
-                ArrayList<float[]> allScored = new ArrayList<float[]>();
-                for (int i = 0; i < count; i++) {
-                    float sc = scores[i];
-                    if (sc < 0.25f) continue;
-                    int cls = classRaw[i] & 0xFF;
-                    allScored.add(new float[]{sc, cls});
-                    if (cls == 0 && sc >= 0.12f) {
-                        cand.add(new float[]{sc, cls,
-                                boxes[i * 4] / S, boxes[i * 4 + 1] / S,
-                                boxes[i * 4 + 2] / S, boxes[i * 4 + 3] / S});
-                    }
+                ArrayList<Float> topScores = new ArrayList<Float>();
+                for (int i = 0; i < nAnch; i++) {
+                    float sc = channels == 5 ? o[4 * nAnch + i] : o[4 * nAnch + i];
+                    if (sc < 0.20f) continue;
+                    topScores.add(sc);
+                    float cx = o[i], cy = o[nAnch + i];
+                    float w = o[2 * nAnch + i], h = o[3 * nAnch + i];
+                    float x1 = ((cx - w / 2f) - padX) / nw;
+                    float y1 = ((cy - h / 2f) - padY) / nh;
+                    float x2 = ((cx + w / 2f) - padX) / nw;
+                    float y2 = ((cy + h / 2f) - padY) / nh;
+                    if (x2 - x1 < 0.02f || y2 - y1 < 0.03f) continue;
+                    cand.add(new float[]{sc, 0, x1, y1, x2, y2});
                 }
-                allScored.sort((a, b) -> Float.compare(b[0], a[0]));
+                topScores.sort((a, b) -> Float.compare(b, a));
                 StringBuilder allDet = new StringBuilder();
-                for (int i = 0; i < Math.min(8, allScored.size()); i++) {
+                for (int i = 0; i < Math.min(8, topScores.size()); i++) {
                     if (i > 0) allDet.append(' ');
-                    allDet.append((int) allScored.get(i)[1]).append(':')
-                            .append(String.format("%.2f", allScored.get(i)[0]));
+                    allDet.append("0:").append(String.format("%.2f", topScores.get(i)));
                 }
                 lastDetections = allDet.toString();
-
+                long nowInf = System.currentTimeMillis();
+                if (nowInf - lastInferLogMs > 5000) {
+                    lastInferLogMs = nowInf;
+                    log("AI infer=" + inferMs + "ms dets=" + cand.size());
+                }
                 cand.sort((a, b) -> Float.compare(b[0], a[0]));
                 ArrayList<float[]> kept = new ArrayList<float[]>();
                 for (float[] cd : cand) {
@@ -1463,6 +1494,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 for (float[] cd : kept) {
                     float x1 = clamp01(cd[2]), y1 = clamp01(cd[3]);
                     float x2 = clamp01(cd[4]), y2 = clamp01(cd[5]);
+                    if (x2 - x1 < 0.02f || y2 - y1 < 0.03f) continue;
                     float cx = (x1 + x2) / 2f, cy = (y1 + y2) / 2f;
                     if (!insideZone(cx, cy)) continue;
                     out.add(new float[]{x1, y1, x2, y2, cd[0]});
