@@ -151,10 +151,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private int followType = -1;
     private Button followBtn;
     private volatile boolean aiTestNext = false;
+    private int followSpeed = 1;
     private final Runnable followStop = new Runnable() {
         @Override public void run() {
             if (followType >= 0) {
-                ptz(followType, 1, 1);
+                ptz(followType, 1, followSpeed);
                 followType = -1;
             }
         }
@@ -163,7 +164,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private float[] followLock = null;
     private long followLockMs = 0;
     private int followConfirm = 0;
-    private long lastFollowPulseMs = 0;
+    // State kontrol PD tracking
+    private float[] followPrevCenter = null;
+    private long followPrevGrabMs = 0;
+    private float[] followPrevErr = new float[]{0f, 0f};
+    private float[] followIntegral = new float[]{0f, 0f};
+    private long lastTickMs = 0;
+    private long lastPulseEndMs = 0;
     private boolean playRequested = false;
     private boolean recording = false;
     private boolean devListRequested = false;
@@ -432,8 +439,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     mainHandler.removeCallbacks(followStop);
                     followLock = null;
                     followConfirm = 0;
+                    followPrevCenter = null;
+                    followIntegral[0] = 0;
+                    followIntegral[1] = 0;
                     if (followType >= 0) {
-                        ptz(followType, 1, 1);
+                        ptz(followType, 1, followSpeed);
                         followType = -1;
                     }
                 }
@@ -1042,7 +1052,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 int r = FunSDK.MediaSnapImage(playerHandle, tmp.getAbsolutePath(), 0);
                 if (r < 0) grabInFlight = false;
             }
-            mainHandler.postDelayed(this, 400);
+            mainHandler.postDelayed(this, 300);
         }
     };
 
@@ -1325,11 +1335,16 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         return best;
     }
 
-    // Tracking terkunci satu target: hanya kotak orang dengan skor >=0.45,
-    // harus terdeteksi di posisi yang sama 2 frame berturut-turut sebelum
-    // bergerak, dan denyut dibatasi (cooldown 900ms, speed 1, durasi
-    // 200-450ms). Versi sebelumnya berganti target bebas (termasuk kotak
-    // gerak palsu) sehingga kamera geser-geser sendiri tanpa presisi.
+    // Tracking PD terkunci satu target. Plant-nya integrator (perintah
+    // PTZ = kecepatan sudut), jadi kontrol yang tepat adalah PD atas
+    // error posisi + feedforward kecepatan target, bukan PID penuh:
+    // integral dibatasi kecil hanya untuk mengoreksi bias kecil.
+    //   e = posisi prediksi target (kecepatan * umur frame) - tengah
+    //   u = Kp*e + Kd*de/dt + Ki*integral   (per sumbu, dominan dipilih)
+    //   denyut = start dengan durasi sebanding |u|, speed naik bila |u| besar
+    // Target: hanya orang skor>=0.45, terkunci identitasnya, terkonfirmasi
+    // 2 frame saat akuisisi baru. Kotak yang dipakai adalah kotak mentah
+    // (pra-prediksi display) agar tidak ada loop umpan-balik.
     private void aiFollowTick() {
         long now = System.currentTimeMillis();
         float[] cand = null;
@@ -1348,7 +1363,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
         if (cand == null) {
             followConfirm = 0;
-            if (now - followLockMs > 3000) followLock = null;
+            followIntegral[0] *= 0.9f;
+            followIntegral[1] *= 0.9f;
+            if (now - followLockMs > 3000) {
+                followLock = null;
+                followPrevCenter = null;
+            }
             return;
         }
         boolean sameTarget = followLock != null && centerDist(cand, followLock) < 0.2f;
@@ -1356,30 +1376,76 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         followLock = cand.clone();
         followLockMs = now;
         if (followConfirm < 2) return;
-        if (now - lastFollowPulseMs < 900) return;
-        float cx = (cand[0] + cand[2]) / 2f, cy = (cand[1] + cand[3]) / 2f;
-        float dx = cx - 0.5f, dy = cy - 0.5f;
-        final int type;
-        float off;
-        if (Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) > 0.18f) {
-            type = dx > 0 ? PAN_LEFT : PAN_RIGHT;
-            off = Math.abs(dx);
-        } else if (Math.abs(dy) > 0.18f) {
-            type = dy > 0 ? TILT_DOWN : TILT_UP;
-            off = Math.abs(dy);
-        } else {
-            return;
+
+        float rawCx = (cand[0] + cand[2]) / 2f, rawCy = (cand[1] + cand[3]) / 2f;
+        // Kecepatan target dari dua frame mentah terakhir.
+        float vx = 0f, vy = 0f;
+        if (followPrevCenter != null && curGrabMs > followPrevGrabMs) {
+            float dtGrab = (curGrabMs - followPrevGrabMs) / 1000f;
+            if (dtGrab > 0.05f && dtGrab < 3f) {
+                vx = (rawCx - followPrevCenter[0]) / dtGrab;
+                vy = (rawCy - followPrevCenter[1]) / dtGrab;
+                float lim = 1.5f;
+                vx = Math.max(-lim, Math.min(lim, vx));
+                vy = Math.max(-lim, Math.min(lim, vy));
+            }
         }
-        final long dur = Math.max(200, Math.min(450, (long) (200 + off * 600)));
-        lastFollowPulseMs = now;
+        // Posisi target sekarang: majukan dari waktu pengambilan frame.
+        float age = Math.min(1.2f, Math.max(0f, (now - curGrabMs) / 1000f));
+        float ex = rawCx + vx * age - 0.5f;
+        float ey = rawCy + vy * age - 0.5f;
+
+        float dtTick = lastTickMs > 0 ? (now - lastTickMs) / 1000f : 0.6f;
+        dtTick = Math.max(0.1f, Math.min(2f, dtTick));
+        float edx = (ex - followPrevErr[0]) / dtTick;
+        float edy = (ey - followPrevErr[1]) / dtTick;
+        followIntegral[0] = clampIntegral(followIntegral[0] + ex * dtTick);
+        followIntegral[1] = clampIntegral(followIntegral[1] + ey * dtTick);
+
+        final float KP = 1.8f, KD = 0.30f, KI = 0.25f;
+        float ux = KP * ex + KD * edx + KI * followIntegral[0];
+        float uy = KP * ey + KD * edy + KI * followIntegral[1];
+
+        followPrevCenter = new float[]{rawCx, rawCy};
+        followPrevGrabMs = curGrabMs;
+        followPrevErr[0] = ex;
+        followPrevErr[1] = ey;
+        lastTickMs = now;
+
+        final int type;
+        final float u;
+        final boolean isPan;
+        if (Math.abs(ux) >= Math.abs(uy)) {
+            if (Math.abs(ux) < 0.12f) return;
+            type = ux > 0 ? PAN_LEFT : PAN_RIGHT;
+            u = ux;
+            isPan = true;
+        } else {
+            if (Math.abs(uy) < 0.12f) return;
+            type = uy > 0 ? TILT_DOWN : TILT_UP;
+            u = uy;
+            isPan = false;
+        }
+        if (now < lastPulseEndMs + 200) return; // cooldown pendek antar denyut
+        final long dur = Math.max(150, Math.min(700, (long) (150 + Math.abs(u) * 1000)));
+        final int speed = isPan ? (Math.abs(u) > 0.5f ? 3 : 2) : 2;
+        lastPulseEndMs = now + dur;
+        log("TRACK ex=" + String.format("%.2f", ex) + " ey=" + String.format("%.2f", ey)
+                + " ux=" + String.format("%.2f", ux) + " uy=" + String.format("%.2f", uy)
+                + " type=" + type + " dur=" + dur + " spd=" + speed);
         mainHandler.post(new Runnable() {
             @Override public void run() {
                 mainHandler.removeCallbacks(followStop);
-                ptz(type, 0, 1);
+                followSpeed = speed;
+                ptz(type, 0, speed);
                 followType = type;
                 mainHandler.postDelayed(followStop, dur);
             }
         });
+    }
+
+    private static float clampIntegral(float v) {
+        return Math.max(-0.6f, Math.min(0.6f, v));
     }
 
     private static float centerDist(float[] a, float[] b) {
