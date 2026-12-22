@@ -146,6 +146,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile float[] lastMotionBox = null;
     private volatile long lastMotionMs = 0;
     private long lastBoxLogMs = 0;
+    private volatile boolean aiBusy = false;
     private float[] prevShiftGray = null;
     private long prevShiftGrabMs = 0;
     private float camVelX = 0f, camVelY = 0f; // ternormalisasi/detik (EMA)
@@ -847,16 +848,18 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // Kompensasi gerakan kamera: kotak digeser mengikuti konten
             // sejak snapshot-nya diambil, jadi tetap menempel ke orangnya
             // selama PTZ bergerak (bukan membeku di koordinat lama).
-            float sx = 0f, sy = 0f;
+            float sx = 0f, sy = 0f, ageBox = 0f;
             if (boxGrabMs > 0) {
                 float age = Math.min(0.6f, Math.max(0f,
+                        (System.currentTimeMillis() - boxGrabMs) / 1000f));
+                ageBox = Math.min(0.8f, Math.max(0f,
                         (System.currentTimeMillis() - boxGrabMs) / 1000f));
                 sx = Math.max(-0.35f, Math.min(0.35f, camVelX * age * 0.7f));
                 sy = Math.max(-0.35f, Math.min(0.35f, camVelY * age * 0.7f));
             }
-            float[][] pB = shifted(personBoxes, sx, sy);
-            float[][] tB = shifted(tvBoxes, sx, sy);
-            float[][] mB = shifted(motionBoxes, sx, sy);
+            float[][] pB = shifted(personBoxes, sx, sy, ageBox);
+            float[][] tB = shifted(tvBoxes, sx, sy, ageBox);
+            float[][] mB = shifted(motionBoxes, sx, sy, ageBox);
             drawBoxes(pB, 0.25f, 1.0f, 0.45f, 1.0f);
             drawBoxes(tB, 0.85f, 0.5f, 1.0f, 1.0f);
             drawBoxes(mB, 1.0f, 0.6f, 0.15f, 1.0f);
@@ -982,14 +985,19 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             return ids[0];
         }
 
-        private float[][] shifted(float[][] boxes, float sx, float sy) {
-            if ((sx == 0f && sy == 0f) || boxes == null || boxes.length == 0) return boxes;
+        private float[][] shifted(float[][] boxes, float sx, float sy, float ageSec) {
+            if (boxes == null || boxes.length == 0) return boxes;
             float[][] out = new float[boxes.length][];
             for (int i = 0; i < boxes.length; i++) {
                 float[] b = boxes[i].clone();
                 if (b.length >= 4) {
-                    b[0] += sx; b[2] += sx;
-                    b[1] += sy; b[3] += sy;
+                    float ox = sx, oy = sy;
+                    if (b.length > 6 && ageSec > 0) {
+                        ox += Math.max(-0.35f, Math.min(0.35f, b[5] * ageSec));
+                        oy += Math.max(-0.35f, Math.min(0.35f, b[6] * ageSec));
+                    }
+                    b[0] += ox; b[2] += ox;
+                    b[1] += oy; b[3] += oy;
                 }
                 out[i] = b;
             }
@@ -1104,7 +1112,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 int r = FunSDK.MediaSnapImage(playerHandle, tmp.getAbsolutePath(), 0);
                 if (r < 0) grabInFlight = false;
             }
-            mainHandler.postDelayed(this, 300);
+            mainHandler.postDelayed(this, 200);
         }
     };
 
@@ -1145,7 +1153,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private void processAiFrame(String path) {
         Bitmap bmp = null;
         try {
-            bmp = BitmapFactory.decodeFile(path);
+            BitmapFactory.Options decOpts = new BitmapFactory.Options();
+            decOpts.inSampleSize = 2; // decode setengah ukuran: jauh lebih cepat, input model cuma 416
+            bmp = BitmapFactory.decodeFile(path, decOpts);
             if (bmp == null) return;
             // Estimasi geseran global kamera antar-snapshot (untuk
             // kompensasi kotak selama PTZ bergerak, lihat AiOverlayView).
@@ -1195,6 +1205,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         } catch (Throwable th) {
             log("AI process error: " + th);
         } finally {
+            aiBusy = false;
             if (bmp != null) bmp.recycle();
         }
     }
@@ -1257,7 +1268,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (!dup) {
                 // Coast: majukan kotak mengikuti kecepatan track selama
                 // belum terlihat lagi (maksimal 1 dtk prediksi).
-                float[] pb = tr.box.clone();
+                // Indeks 5,6 = kecepatan track (dipakai GL untuk ekstrapolasi
+                // halus antar-update deteksi).
+                float[] pb = new float[7];
+                System.arraycopy(tr.box, 0, pb, 0, Math.min(5, tr.box.length));
+                pb[5] = tr.velX;
+                pb[6] = tr.velY;
                 float coast = Math.min(1.0f, (now - tr.seenMs) / 1000f);
                 if (coast > 0) {
                     pb[0] += tr.velX * coast; pb[2] += tr.velX * coast;
@@ -1745,7 +1761,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             grabInFlight = false;
             final String path5507 = mc != null ? mc.str : null;
             log("MediaSnapImage selesai path=" + path5507);
-            if (aiEnabled && path5507 != null && path5507.endsWith("ai_tmp.jpg")) {
+            if (aiEnabled && path5507 != null && path5507.endsWith("ai_tmp.jpg") && !aiBusy) {
+                aiBusy = true;
                 aiExec.execute(new Runnable() {
                     @Override public void run() { processAiFrame(path5507); }
                 });
