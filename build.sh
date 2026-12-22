@@ -23,10 +23,12 @@ cp "$ICSEE/native/arm64/lib/arm64-v8a/libFunSDK.so" \
    "$ICSEE/native/arm64/lib/arm64-v8a/libvrsoft.so" \
    "$ICSEE/native/arm64/lib/arm64-v8a/libfisheye.so" \
    "$STAGE/lib/arm64-v8a/"
-# Runtime + model deteksi AI di sisi HP (vendor di third_party/tflite/)
-cp "$ROOT/third_party/tflite/libtensorflowlite_jni.so" "$STAGE/lib/arm64-v8a/"
+# Runtime + model deteksi AI di sisi HP (vendor di third_party/)
+cp "$ROOT/third_party/onnxruntime/libonnxruntime.so" \
+   "$ROOT/third_party/onnxruntime/libonnxruntime4j_jni.so" \
+   "$STAGE/lib/arm64-v8a/"
 mkdir -p "$STAGE/assets/models"
-cp "$ROOT/third_party/tflite/yolo11n-seg.tflite" "$STAGE/assets/models/"
+cp "$ROOT/third_party/onnx/nanodet_plus_m_416.onnx" "$STAGE/assets/models/"
 
 echo "== compile stub (hanya untuk javac/d8 --lib) =="
 find src/stub -name '*.java' > "$BUILD/stub.list"
@@ -35,14 +37,14 @@ jar cf "$BUILD/stub.jar" -C "$BUILD/stub-classes" .
 
 echo "== compile sampel =="
 find src/sample -name '*.java' > "$BUILD/sample.list"
-javac --release 17 -cp "$AJAR:$BUILD/stub.jar:$ROOT/third_party/tflite/classes.jar:$ROOT/third_party/tflite/classes-api.jar" -d "$BUILD/sample-classes" @"$BUILD/sample.list"
+javac --release 17 -cp "$AJAR:$BUILD/stub.jar:$ROOT/third_party/onnxruntime/classes.jar" -d "$BUILD/sample-classes" @"$BUILD/sample.list"
 jar cf "$BUILD/sample.jar" -C "$BUILD/sample-classes" .
 
 # Nomor dex sampel harus RUNTUT setelah dex asli: loader berhenti di
 # nomor yang hilang (7.9.5_G hanya 7 dex -> sampel classes8.dex, bukan 9).
 NEXT_DEX=$(( $(ls "$ICSEE/dex_extract"/classes*.dex | wc -l) + 1 ))
 echo "== d8 sampel -> classes${NEXT_DEX}.dex =="
-d8 --lib "$AJAR" --lib "$BUILD/stub.jar" --min-api 24 --output "$BUILD/dex" "$BUILD/sample.jar" "$ROOT/third_party/tflite/classes.jar" "$ROOT/third_party/tflite/classes-api.jar"
+d8 --lib "$AJAR" --lib "$BUILD/stub.jar" --min-api 24 --output "$BUILD/dex" "$BUILD/sample.jar" "$ROOT/third_party/onnxruntime/classes.jar"
 cp "$BUILD/dex/classes.dex" "$STAGE/classes${NEXT_DEX}.dex"
 
 echo "== dex asli iCSee =="

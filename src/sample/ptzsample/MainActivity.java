@@ -51,7 +51,11 @@ import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import org.tensorflow.lite.Interpreter;
+import ai.onnxruntime.OnnxTensor;
+import ai.onnxruntime.OrtEnvironment;
+import ai.onnxruntime.OrtSession;
+
+import java.util.Collections;
 
 /**
  * Sampel minimal iCSee/FunSDK: login akun XM, terima gambar (live view),
@@ -133,8 +137,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private long lastPtzStartMs = 0;
     private long lastPtzEndMs = 0;
     private final ExecutorService aiExec = Executors.newSingleThreadExecutor();
-    private volatile Interpreter aiInterp = null;
-    private volatile boolean aiInterpFailed = false;
+    private volatile OrtSession aiSession = null;
+    private volatile OrtEnvironment aiEnv = null;
+    private volatile boolean aiFailed = false;
     private volatile int aiInputSize = 640;
     private volatile String lastDetections = "";
     private volatile int aiOutProto = -1, aiOutBox = -1, aiOutCls = -1, aiOutCoeff = -1;
@@ -1069,45 +1074,36 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
     };
 
-    private Interpreter ensureInterp() {
-        if (aiInterp != null || aiInterpFailed) return aiInterp;
+    private OrtSession ensureSession() {
+        if (aiSession != null || aiFailed) return aiSession;
         synchronized (this) {
-            if (aiInterp != null || aiInterpFailed) return aiInterp;
+            if (aiSession != null || aiFailed) return aiSession;
             try {
-                InputStream in = getAssets().open("models/yolo11n-seg.tflite");
+                InputStream in = getAssets().open("models/nanodet_plus_m_416.onnx");
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[65536];
                 int n;
                 while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
                 in.close();
                 byte[] bytes = bos.toByteArray();
-                ByteBuffer model = ByteBuffer.allocateDirect(bytes.length);
-                model.put(bytes);
-                model.position(0);
-                aiInterp = new Interpreter(model, new Interpreter.Options().setNumThreads(4));
-                int[] inShape = aiInterp.getInputTensor(0).shape();
-                aiInputSize = inShape.length > 1 ? inShape[1] : 640;
-                // Petakan output YOLO11-seg berdasarkan bentuk tensor:
-                // proto [1,160,160,32], box [1,4,8400], cls [1,80,8400], coeff [1,32,8400]
-                for (int oi = 0; oi < aiInterp.getOutputTensorCount(); oi++) {
-                    int[] s = aiInterp.getOutputTensor(oi).shape();
-                    if (s.length == 4 && s[3] == 32) aiOutProto = oi;
-                    else if (s.length == 3 && s[1] == 4) aiOutBox = oi;
-                    else if (s.length == 3 && s[1] == 80) aiOutCls = oi;
-                    else if (s.length == 3 && s[1] == 32) aiOutCoeff = oi;
+                aiEnv = OrtEnvironment.getEnvironment();
+                OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
+                opts.setIntraOpNumThreads(4);
+                aiSession = aiEnv.createSession(bytes, opts);
+                try {
+                    ai.onnxruntime.NodeInfo info = aiSession.getInputInfo().values().iterator().next();
+                    long[] shape = ((ai.onnxruntime.TensorInfo) info.getInfo()).getShape();
+                    // NCHW: tinggi ada di indeks 2 (indeks 1 adalah channel=3)
+                    if (shape.length == 4 && shape[2] > 0) aiInputSize = (int) shape[2];
+                    else if (shape.length > 1 && shape[1] > 0) aiInputSize = (int) shape[1];
+                } catch (Throwable ignored) {
                 }
-                StringBuilder shapes = new StringBuilder();
-                for (int oi = 0; oi < aiInterp.getOutputTensorCount(); oi++) {
-                    shapes.append(" out").append(oi).append("=");
-                    for (int d : aiInterp.getOutputTensor(oi).shape()) shapes.append(d).append("x");
-                }
-                log("AI: model deteksi orang dimuat (" + bytes.length + " byte) input="
-                        + aiInputSize + shapes);
+                log("AI: model NanoDet-Plus dimuat (" + bytes.length + " byte) input=" + aiInputSize);
             } catch (Throwable th) {
-                aiInterpFailed = true;
-                log("AI: gagal memuat model (" + th + "), lanjut deteksi gerak saja");
+                aiFailed = true;
+                log("AI: gagal memuat model (" + th + ")");
             }
-            return aiInterp;
+            return aiSession;
         }
     }
 
@@ -1140,7 +1136,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (aiTestNext) {
                 aiTestNext = false;
                 AiOverlayView ov = surfaceView instanceof AiOverlayView ? (AiOverlayView) surfaceView : null;
-                log("AI TEST: model=" + (aiInterpFailed ? "GAGAL" : aiInterp != null ? "OK" : "-")
+                log("AI TEST: model=" + (aiFailed ? "GAGAL" : aiSession != null ? "OK" : "-")
                         + " orang=" + (ov != null ? ov.personBoxes.length : -1)
                         + " tv=" + (ov != null ? ov.tvBoxes.length : -1)
                         + " gerak=" + (ov != null ? ov.motionBoxes.length : -1)
@@ -1216,95 +1212,78 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // xywh ternormalisasi kanvas letterbox) + proto [1,160,160,32].
     // Di sini: letterbox 640, argmax kelas, NMS, un-letterbox, lalu mask
     // orang terbaik direkonstruksi dari proto x koefisien untuk overlay.
+    // NanoDet-Plus-m 416 via ONNX Runtime: model sudah ter-decode di graph
+    // (output boxes/scores/class_idx per anchor). Preprocess: stretch
+    // resize ke 416, RGB /255, NCHW float (terverifikasi di host).
     private ArrayList<float[]> runPersonModel(Bitmap bmp) {
         ArrayList<float[]> out = new ArrayList<float[]>();
-        Interpreter interp = ensureInterp();
-        if (interp == null || aiOutBox < 0 || aiOutCls < 0) return out;
+        OrtSession session = ensureSession();
+        if (session == null) return out;
         try {
             final int S = aiInputSize;
-            float scaleF = Math.min((float) S / bmp.getWidth(), (float) S / bmp.getHeight());
-            int nw = Math.round(bmp.getWidth() * scaleF);
-            int nh = Math.round(bmp.getHeight() * scaleF);
-            int padX = (S - nw) / 2, padY = (S - nh) / 2;
-            Bitmap resized = Bitmap.createScaledBitmap(bmp, nw, nh, true);
-            Bitmap canvasBmp = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888);
-            Canvas cv = new Canvas(canvasBmp);
-            cv.drawColor(Color.rgb(114, 114, 114));
-            cv.drawBitmap(resized, padX, padY, null);
-            if (resized != bmp) resized.recycle();
+            Bitmap scaled = Bitmap.createScaledBitmap(bmp, S, S, true);
             int[] px = new int[S * S];
-            canvasBmp.getPixels(px, 0, S, 0, 0, S, S);
-            canvasBmp.recycle();
-            ByteBuffer input = ByteBuffer.allocateDirect(S * S * 3);
-            input.order(ByteOrder.nativeOrder());
-            for (int p : px) {
-                input.put((byte) ((p >> 16) & 0xFF));
-                input.put((byte) ((p >> 8) & 0xFF));
-                input.put((byte) (p & 0xFF));
+            scaled.getPixels(px, 0, S, 0, 0, S, S);
+            if (scaled != bmp) scaled.recycle();
+            float[] data = new float[S * S * 3];
+            for (int i = 0; i < px.length; i++) {
+                int p = px[i];
+                data[i * 3] = ((p >> 16) & 0xFF) / 255f;
+                data[i * 3 + 1] = ((p >> 8) & 0xFF) / 255f;
+                data[i * 3 + 2] = (p & 0xFF) / 255f;
             }
-            input.position(0);
+            OnnxTensor input = OnnxTensor.createTensor(aiEnv,
+                    java.nio.FloatBuffer.wrap(data), new long[]{1, 3, S, S});
+            OrtSession.Result result = null;
+            try {
+                synchronized (session) {
+                    result = session.run(Collections.singletonMap("image", input));
+                }
+                float[] boxes = tensorFloats(result, "boxes");
+                float[] scores = tensorFloats(result, "scores");
+                byte[] classRaw = tensorBytes(result, "class_idx");
+                int count = Math.min(scores.length, Math.min(boxes.length / 4, classRaw.length));
+                ArrayList<float[]> cand = new ArrayList<float[]>();
+                ArrayList<float[]> allScored = new ArrayList<float[]>();
+                for (int i = 0; i < count; i++) {
+                    float sc = scores[i];
+                    if (sc < 0.25f) continue;
+                    int cls = classRaw[i] & 0xFF;
+                    allScored.add(new float[]{sc, cls});
+                    if (cls == 0 && sc >= 0.35f) {
+                        cand.add(new float[]{sc, cls,
+                                boxes[i * 4] / S, boxes[i * 4 + 1] / S,
+                                boxes[i * 4 + 2] / S, boxes[i * 4 + 3] / S});
+                    }
+                }
+                allScored.sort((a, b) -> Float.compare(b[0], a[0]));
+                StringBuilder allDet = new StringBuilder();
+                for (int i = 0; i < Math.min(8, allScored.size()); i++) {
+                    if (i > 0) allDet.append(' ');
+                    allDet.append((int) allScored.get(i)[1]).append(':')
+                            .append(String.format("%.2f", allScored.get(i)[0]));
+                }
+                lastDetections = allDet.toString();
 
-            int[] boxShape = interp.getOutputTensor(aiOutBox).shape();
-            int nAnchors = boxShape[2];
-            byte[][][] boxesB = new byte[1][4][nAnchors];
-            byte[][][] clsB = new byte[1][80][nAnchors];
-            // Mask segmentasi tidak dipakai (dimatikan): coeff/proto tidak diminta.
-            Map<Integer, Object> outputs = new HashMap<Integer, Object>();
-            outputs.put(aiOutBox, boxesB);
-            outputs.put(aiOutCls, clsB);
-            synchronized (interp) {
-                interp.runForMultipleInputsOutputs(new Object[]{input}, outputs);
-            }
-            float boxScale = interp.getOutputTensor(aiOutBox).quantizationParams().getScale();
-            int boxZero = interp.getOutputTensor(aiOutBox).quantizationParams().getZeroPoint();
-            float clsScale = interp.getOutputTensor(aiOutCls).quantizationParams().getScale();
-            int clsZero = interp.getOutputTensor(aiOutCls).quantizationParams().getZeroPoint();
-            // Kandidat: [score, cls, x1,y1,x2,y2 (kanvas), anchorIdx]
-            ArrayList<float[]> cand = new ArrayList<float[]>();
-            ArrayList<float[]> allScored = new ArrayList<float[]>();
-            for (int i = 0; i < nAnchors; i++) {
-                int bestCls = -1;
-                float bestSc = -1f;
-                for (int c = 0; c < 80; c++) {
-                    float v = (clsB[0][c][i] - clsZero) * clsScale;
-                    if (v > bestSc) { bestSc = v; bestCls = c; }
+                cand.sort((a, b) -> Float.compare(b[0], a[0]));
+                ArrayList<float[]> kept = new ArrayList<float[]>();
+                for (float[] cd : cand) {
+                    boolean overlap = false;
+                    for (float[] k : kept) {
+                        if (iou(cd, k) > 0.45f) { overlap = true; break; }
+                    }
+                    if (!overlap) kept.add(cd);
                 }
-                if (bestSc < 0.25f) continue;
-                allScored.add(new float[]{bestSc, bestCls});
-                if (bestCls == 0 && bestSc >= 0.35f) {
-                    float cx = (boxesB[0][0][i] - boxZero) * boxScale;
-                    float cy = (boxesB[0][1][i] - boxZero) * boxScale;
-                    float w = (boxesB[0][2][i] - boxZero) * boxScale;
-                    float h = (boxesB[0][3][i] - boxZero) * boxScale;
-                    cand.add(new float[]{bestSc, bestCls, cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2, i});
+                for (float[] cd : kept) {
+                    float x1 = clamp01(cd[2]), y1 = clamp01(cd[3]);
+                    float x2 = clamp01(cd[4]), y2 = clamp01(cd[5]);
+                    float cx = (x1 + x2) / 2f, cy = (y1 + y2) / 2f;
+                    if (!insideZone(cx, cy)) continue;
+                    out.add(new float[]{x1, y1, x2, y2, cd[0]});
                 }
-            }
-            allScored.sort((a, b) -> Float.compare(b[0], a[0]));
-            StringBuilder allDet = new StringBuilder();
-            for (int i = 0; i < Math.min(8, allScored.size()); i++) {
-                if (i > 0) allDet.append(' ');
-                allDet.append((int) allScored.get(i)[1]).append(':')
-                        .append(String.format("%.2f", allScored.get(i)[0]));
-            }
-            lastDetections = allDet.toString();
-
-            cand.sort((a, b) -> Float.compare(b[0], a[0]));
-            ArrayList<float[]> kept = new ArrayList<float[]>();
-            for (float[] cd : cand) {
-                boolean overlap = false;
-                for (float[] k : kept) {
-                    if (iou(cd, k) > 0.45f) { overlap = true; break; }
-                }
-                if (!overlap) kept.add(cd);
-            }
-            for (float[] cd : kept) {
-                float x1 = clamp01(((cd[2] * S) - padX) / nw);
-                float y1 = clamp01(((cd[3] * S) - padY) / nh);
-                float x2 = clamp01(((cd[4] * S) - padX) / nw);
-                float y2 = clamp01(((cd[5] * S) - padY) / nh);
-                float cx = (x1 + x2) / 2f, cy = (y1 + y2) / 2f;
-                if (!insideZone(cx, cy)) continue;
-                out.add(new float[]{x1, y1, x2, y2, cd[0]});
+            } finally {
+                if (result != null) result.close();
+                input.close();
             }
             if (surfaceView instanceof AiOverlayView) {
                 ((AiOverlayView) surfaceView).tvBoxes = new float[0][];
@@ -1313,6 +1292,22 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             log("AI person model error: " + th);
         }
         return out;
+    }
+
+    private float[] tensorFloats(OrtSession.Result result, String name) throws Exception {
+        OnnxTensor t = (OnnxTensor) result.get(name).get();
+        java.nio.FloatBuffer fb = t.getFloatBuffer();
+        float[] arr = new float[fb.remaining()];
+        fb.get(arr);
+        return arr;
+    }
+
+    private byte[] tensorBytes(OrtSession.Result result, String name) throws Exception {
+        OnnxTensor t = (OnnxTensor) result.get(name).get();
+        java.nio.ByteBuffer bb = t.getByteBuffer();
+        byte[] arr = new byte[bb.remaining()];
+        bb.get(arr);
+        return arr;
     }
 
     // Deteksi gerak frame-diff: menangkap bayi merangkak/berguling yang
