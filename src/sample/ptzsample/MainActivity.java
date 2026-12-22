@@ -154,11 +154,16 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private final Runnable followStop = new Runnable() {
         @Override public void run() {
             if (followType >= 0) {
-                ptz(followType, 1, 2);
+                ptz(followType, 1, 1);
                 followType = -1;
             }
         }
     };
+    private volatile float[][] lastRawPersons = new float[0][];
+    private float[] followLock = null;
+    private long followLockMs = 0;
+    private int followConfirm = 0;
+    private long lastFollowPulseMs = 0;
     private boolean playRequested = false;
     private boolean recording = false;
     private boolean devListRequested = false;
@@ -425,8 +430,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 followBtn.setText(followEnabled ? "Ikuti Bayi: ON" : "Ikuti Bayi: OFF");
                 if (!followEnabled) {
                     mainHandler.removeCallbacks(followStop);
+                    followLock = null;
+                    followConfirm = 0;
                     if (followType >= 0) {
-                        ptz(followType, 1, 2);
+                        ptz(followType, 1, 1);
                         followType = -1;
                     }
                 }
@@ -956,8 +963,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     xRight, y1,  xRight, y2,  x1, y2,
                 };
                 float[] uv = {
-                    0f, 1f,  1f, 1f,  0f, 0f,
-                    1f, 1f,  1f, 0f,  0f, 0f,
+                    0f, 0f,  1f, 0f,  0f, 1f,
+                    1f, 0f,  1f, 1f,  0f, 1f,
                 };
                 FloatBuffer pb = ByteBuffer.allocateDirect(pos.length * 4)
                         .order(ByteOrder.nativeOrder()).asFloatBuffer();
@@ -1084,6 +1091,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             bmp = BitmapFactory.decodeFile(path);
             if (bmp == null) return;
             ArrayList<float[]> persons = runPersonModel(bmp);
+            // Salin kotak mentah (sebelum prediksi) untuk tracking: memakai
+            // kotak hasil prediksi sebagai target membuat loop umpan-balik.
+            float[][] rawCopy = new float[persons.size()][];
+            for (int i = 0; i < persons.size(); i++) rawCopy[i] = persons.get(i).clone();
+            lastRawPersons = rawCopy;
             predictPersons(persons);
             if (surfaceView instanceof AiOverlayView) {
                 ((AiOverlayView) surfaceView).personBoxes =
@@ -1313,38 +1325,67 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         return best;
     }
 
-    // Satu langkah tracking per frame deteksi: target kotak terbesar
-    // (orang diutamakan, lalu gerak). Di luar deadzone -> denyut PTZ
-    // pendek ke arah target (pemetaan sama seperti tombol: pan ditukar
-    // karena kamera terpasang terbalik), stop terjadwal otomatis.
+    // Tracking terkunci satu target: hanya kotak orang dengan skor >=0.45,
+    // harus terdeteksi di posisi yang sama 2 frame berturut-turut sebelum
+    // bergerak, dan denyut dibatasi (cooldown 900ms, speed 1, durasi
+    // 200-450ms). Versi sebelumnya berganti target bebas (termasuk kotak
+    // gerak palsu) sehingga kamera geser-geser sendiri tanpa presisi.
     private void aiFollowTick() {
-        if (!(surfaceView instanceof AiOverlayView)) return;
-        AiOverlayView ov = (AiOverlayView) surfaceView;
-        float[] t = largestBox(ov.personBoxes);
-        if (t == null) t = largestBox(ov.motionBoxes);
-        if (t == null) return;
-        float cx = (t[0] + t[2]) / 2f, cy = (t[1] + t[3]) / 2f;
+        long now = System.currentTimeMillis();
+        float[] cand = null;
+        float bestDist = Float.MAX_VALUE;
+        if (lastRawPersons != null) {
+            for (float[] b : lastRawPersons) {
+                if (b == null || b.length < 5 || b[4] < 0.45f) continue;
+                if (followLock != null) {
+                    float d = centerDist(b, followLock);
+                    if (d < bestDist) { bestDist = d; cand = b; }
+                } else if (cand == null
+                        || (b[2] - b[0]) * (b[3] - b[1]) > (cand[2] - cand[0]) * (cand[3] - cand[1])) {
+                    cand = b;
+                }
+            }
+        }
+        if (cand == null) {
+            followConfirm = 0;
+            if (now - followLockMs > 3000) followLock = null;
+            return;
+        }
+        boolean sameTarget = followLock != null && centerDist(cand, followLock) < 0.2f;
+        followConfirm = sameTarget ? followConfirm + 1 : 1;
+        followLock = cand.clone();
+        followLockMs = now;
+        if (followConfirm < 2) return;
+        if (now - lastFollowPulseMs < 900) return;
+        float cx = (cand[0] + cand[2]) / 2f, cy = (cand[1] + cand[3]) / 2f;
         float dx = cx - 0.5f, dy = cy - 0.5f;
         final int type;
         float off;
-        if (Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) > 0.10f) {
+        if (Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) > 0.18f) {
             type = dx > 0 ? PAN_LEFT : PAN_RIGHT;
             off = Math.abs(dx);
-        } else if (Math.abs(dy) > 0.10f) {
+        } else if (Math.abs(dy) > 0.18f) {
             type = dy > 0 ? TILT_DOWN : TILT_UP;
             off = Math.abs(dy);
         } else {
             return;
         }
-        final long dur = Math.max(250, Math.min(700, (long) (250 + off * 1200)));
+        final long dur = Math.max(200, Math.min(450, (long) (200 + off * 600)));
+        lastFollowPulseMs = now;
         mainHandler.post(new Runnable() {
             @Override public void run() {
                 mainHandler.removeCallbacks(followStop);
-                ptz(type, 0, 2);
+                ptz(type, 0, 1);
                 followType = type;
                 mainHandler.postDelayed(followStop, dur);
             }
         });
+    }
+
+    private static float centerDist(float[] a, float[] b) {
+        float dx = (a[0] + a[2]) / 2f - (b[0] + b[2]) / 2f;
+        float dy = (a[1] + a[3]) / 2f - (b[1] + b[3]) / 2f;
+        return (float) Math.hypot(dx, dy);
     }
 
     // ------------------------------------------------------------------ SDK callback
