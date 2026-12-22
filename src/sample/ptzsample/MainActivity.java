@@ -174,6 +174,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private Button followBtn;
     private volatile boolean aiTestNext = false;
     private int followSpeed = 1;
+    private long followMoveStartMs = 0;
+    private long ptzLastSentMs = 0;
+    private long ptzLatencyMs = 300; // EMA delay perintah PTZ (balasan 5105)
     private final Runnable followStop = new Runnable() {
         @Override public void run() {
             if (followType >= 0) {
@@ -759,6 +762,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         } else { // 1 = stop
             lastPtzEndMs = System.currentTimeMillis();
         }
+        ptzLastSentMs = System.currentTimeMillis();
         int r = FunSDK.DevPTZControl(hUser, dev, 0, controlType, startStop, Math.max(1, speed), 0);
         log("DevPTZControl type=" + controlType + " startStop=" + startStop + " speed=" + speed + " ret=" + r);
     }
@@ -1692,36 +1696,41 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         followPrevErr[1] = ey;
         lastTickMs = now;
 
-        final int type;
-        final float u;
-        final boolean isPan;
-        if (Math.abs(ux) >= Math.abs(uy)) {
-            if (Math.abs(ux) < 0.12f) return;
-            type = ux > 0 ? PAN_LEFT : PAN_RIGHT;
-            u = ux;
-            isPan = true;
-        } else {
-            if (Math.abs(uy) < 0.12f) return;
-            type = uy > 0 ? TILT_DOWN : TILT_UP;
-            u = uy;
-            isPan = false;
+        // Kontrol kecepatan kontinu: motor dibiarkan berputar selama
+        // error masih searah; berhenti mendahului sebesar delay perintah
+        // PTZ terukur agar berhenti tepat di tengah (bukan denyut on/off).
+        boolean isPan = Math.abs(ux) >= Math.abs(uy);
+        float u = isPan ? ux : uy;
+        float e = isPan ? ex : ey;
+        float ed = isPan ? edx : edy;
+        int wantType = isPan ? (u > 0 ? PAN_LEFT : PAN_RIGHT)
+                             : (u > 0 ? TILT_DOWN : TILT_UP);
+        int wantSpeed = isPan ? (Math.abs(u) > 0.55f ? 3 : Math.abs(u) > 0.28f ? 2 : 1)
+                              : (Math.abs(u) > 0.5f ? 2 : 1);
+        if (followType >= 0) {
+            float latSec = ptzLatencyMs / 1000f;
+            float eStop = e + ed * latSec;
+            boolean crossZero = (e > 0) != (eStop > 0);
+            boolean tooLong = now - followMoveStartMs > 4000;
+            boolean speedChange = wantType == followType && wantSpeed != followSpeed
+                    && now - followMoveStartMs > 1500;
+            if (crossZero || Math.abs(eStop) < 0.05f || tooLong || speedChange) {
+                final int ft = followType, fs = followSpeed;
+                followType = -1;
+                log("TRACK STOP type=" + ft + " eStop=" + String.format("%.2f", eStop)
+                        + " lat=" + ptzLatencyMs + "ms");
+                mainHandler.post(() -> ptz(ft, 1, fs));
+            }
+            return;
         }
-        if (now < lastPulseEndMs + 200) return; // cooldown pendek antar denyut
-        final long dur = Math.max(150, Math.min(700, (long) (150 + Math.abs(u) * 1000)));
-        final int speed = isPan ? (Math.abs(u) > 0.5f ? 3 : 2) : 2;
-        lastPulseEndMs = now + dur;
+        if (Math.abs(u) < 0.14f) return;
+        followType = wantType;
+        followSpeed = wantSpeed;
+        followMoveStartMs = now;
         log("TRACK ex=" + String.format("%.2f", ex) + " ey=" + String.format("%.2f", ey)
                 + " ux=" + String.format("%.2f", ux) + " uy=" + String.format("%.2f", uy)
-                + " type=" + type + " dur=" + dur + " spd=" + speed);
-        mainHandler.post(new Runnable() {
-            @Override public void run() {
-                mainHandler.removeCallbacks(followStop);
-                followSpeed = speed;
-                ptz(type, 0, speed);
-                followType = type;
-                mainHandler.postDelayed(followStop, dur);
-            }
-        });
+                + " type=" + wantType + " spd=" + wantSpeed + " lat=" + ptzLatencyMs + "ms");
+        mainHandler.post(() -> ptz(wantType, 0, wantSpeed));
     }
 
     private static float clampIntegral(float v) {
@@ -1739,6 +1748,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     @Override
     public int OnFunSDKResult(Message message, MsgContent mc) {
         if (message.what == 5508) lastFrameMs = System.currentTimeMillis();
+        if (message.what == 5105 && ptzLastSentMs > 0) {
+            long lat = System.currentTimeMillis() - ptzLastSentMs;
+            if (lat >= 0 && lat < 5000) {
+                ptzLatencyMs = (long) (0.7f * ptzLatencyMs + 0.3f * lat);
+            }
+            ptzLastSentMs = 0;
+        }
         // Msg statistik frame (5508 dst) datang tiap detik — throttle
         // supaya log UI tidak churn dan mengganggu surface video.
         if (message.what == 5508 || message.what == 5516 || message.what == 5517) {
@@ -1886,6 +1902,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // App asli stop di pause (XMMediaPlayer.u). Restart otomatis terjadi
     // di surfaceChanged bila playRequested.
     private void stopPlayer() {
+        mainHandler.removeCallbacks(followStop);
+        if (followType >= 0) {
+            ptz(followType, 1, followSpeed);
+            followType = -1;
+        }
         mainHandler.removeCallbacks(streamWatchdog);
         mainHandler.removeCallbacks(aiGrab);
         grabInFlight = false;
