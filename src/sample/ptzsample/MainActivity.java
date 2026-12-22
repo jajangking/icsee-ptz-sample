@@ -1265,10 +1265,18 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (best >= 0 && bd < 0.30f) {
                 used[best] = true;
                 float[] d = dets.get(best);
-                float alpha = highStage ? 0.5f : 0.3f;
                 float prevCx = (tr.box[0] + tr.box[2]) / 2f;
                 float prevCy = (tr.box[1] + tr.box[3]) / 2f;
-                for (int k = 0; k < 4; k++) tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
+                // Adaptif: objek diam dihaluskan kuat (anti jitter),
+                // objek bergerak tetap responsif.
+                float spd = (float) Math.hypot(tr.velX, tr.velY);
+                float alpha = highStage ? (spd < 0.05f ? 0.18f : 0.5f)
+                                        : (spd < 0.05f ? 0.12f : 0.3f);
+                float ncx = (d[0] + d[2]) / 2f, ncy = (d[1] + d[3]) / 2f;
+                // Deadband: geseran pusat <1% frame dianggap tidak bergerak.
+                if (Math.hypot(ncx - prevCx, ncy - prevCy) >= 0.01f) {
+                    for (int k = 0; k < 4; k++) tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
+                }
                 tr.box[4] = (1 - alpha) * tr.box[4] + alpha * d[4];
                 if (highStage) tr.hits++;
                 tr.seenMs = now;
@@ -1454,7 +1462,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (prevShiftGray != null && curGrabMs > prevShiftGrabMs) {
             float[] sh = estimateGlobalShift(prevShiftGray, gray);
             float dt = (curGrabMs - prevShiftGrabMs) / 1000f;
-            if (dt > 0.05f && dt < 3f) {
+            if (Math.abs(sh[0]) <= 2 && Math.abs(sh[1]) <= 2) {
+                // Deadband: geseran <=1 langkah grid = noise pengukuran.
+                camVelX *= 0.7f;
+                camVelY *= 0.7f;
+            } else if (dt > 0.05f && dt < 3f) {
                 float vx = (sh[0] / 160f) / dt;
                 float vy = (sh[1] / 90f) / dt;
                 camVelX = 0.6f * camVelX + 0.4f * vx;
@@ -1569,6 +1581,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 float vy = ((best[1] + best[3]) / 2f - (prevPersonBox[1] + prevPersonBox[3]) / 2f) / dt;
                 vx = Math.max(-1.2f, Math.min(1.2f, vx));
                 vy = Math.max(-1.2f, Math.min(1.2f, vy));
+                if (Math.hypot(vx, vy) < 0.03f) { vx = 0f; vy = 0f; }
                 float age = Math.min(1.2f, Math.max(0f,
                         (System.currentTimeMillis() - curGrabMs) / 1000f));
                 float sx = vx * age, sy = vy * age;
