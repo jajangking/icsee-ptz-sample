@@ -6,6 +6,8 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
+import android.graphics.Paint;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
 import android.opengl.GLES20;
@@ -102,6 +104,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // itu (di GLSurfaceView20 asli, classes5.dex) -> SIGSEGV di DeliverFrame.
     private GLSurfaceView20 surfaceView;
     private Button recordBtn;
+    private Button soundBtn;
+    private boolean soundOn = false; // suara live CCTV (speaker HP), bukan talk mic
     private String playingDevId = "";
     private int lastPtzType = -1;
     private int lastPtzSpeed = 1;
@@ -160,7 +164,31 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         int hits;
         float velX, velY;
         float peakScore; // skor halus tertinggi yg pernah dicapai track ini
+        int id; // identitas permanen track (untuk kunci anak)
+        float lastFaceSim = -1f; // kemiripan wajah terakhir vs galeri anak (-1 = tak ada wajah)
+        long lastFaceMs = 0;
+        boolean faceAssigned = false;
     }
+    private int nextTrackId = 1;
+    // Track yang terbit pada frame terakhir, sejajar indeks dengan
+    // overlay personBoxes (diisi smoothPersons).
+    private final ArrayList<StableTrack> lastPublishedTracks = new ArrayList<StableTrack>();
+
+    // --- Kunci anak: SCRFD (deteksi wajah) + ArcFace (embedding) ---
+    // YOLO hanya menemukan "orang"; identitas anak diputuskan dari
+    // kemiripan embedding wajah terhadap galeri wajah anak terdaftar.
+    private Button childBtn, enrollBtn;
+    private volatile boolean childLockEnabled = false;
+    private volatile boolean enrollArmed = false;
+    private final Object faceLock = new Object();
+    private OrtSession faceDetSession, arcSession;
+    private volatile boolean faceFailed = false;
+    private final ArrayList<float[]> childGallery = new ArrayList<float[]>();
+    private volatile StableTrack lockedTrack = null;
+    private int lockCandidateId = -1, lockConfirmCount = 0;
+    private long lastFaceLogMs = 0;
+    private static final float CHILD_SIM_LOCK = 0.45f;
+    private static final float CHILD_SIM_UNLOCK = 0.20f;
     private final ArrayList<StableTrack> stableTracks = new ArrayList<StableTrack>();
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
     private volatile long curGrabMs = 0;
@@ -440,6 +468,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         row.addView(recordBtn);
         addSpaced(body, row, 8);
 
+        soundBtn = prettyButton("🔊 Suara CCTV: OFF", C_BTN_SECONDARY, 14, 48);
+        soundBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleSound(); }
+        });
+        addSpaced(body, soundBtn, 8);
+
         LinearLayout aiRow = new LinearLayout(this);
         aiToggleBtn = prettyButton("Deteksi AI: ON", C_BTN_SECONDARY, 13, 44);
         aiToggleBtn.setOnClickListener(new View.OnClickListener() {
@@ -524,6 +558,42 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         followRow.addView(testBtn);
         addSpaced(body, followRow, 8);
 
+        // Kunci anak: verifikasi wajah (ArcFace) -> satu track terkunci -> PTZ
+        // mengikuti anak saja. Daftarkan wajah anak dulu saat wajahnya jelas
+        // terlihat kamera (tekan lama tombol daftar = hapus semua sampel).
+        LinearLayout childRow = new LinearLayout(this);
+        childBtn = prettyButton("Kunci Anak: OFF", C_BTN_SECONDARY, 13, 44);
+        childBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { toggleChildLock(); }
+        });
+        childBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(44), 1));
+        enrollBtn = prettyButton("Daftarkan Wajah Anak", C_BTN_SECONDARY, 13, 44);
+        enrollBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (playerHandle < 0) { log("Daftar wajah: belum Play. Tekan Play Live dulu."); return; }
+                enrollArmed = !enrollArmed;
+                if (enrollArmed) log("Daftar wajah: arahkan wajah anak ke kamera, wajah terbesar akan disimpan.");
+                updateChildBtns();
+            }
+        });
+        enrollBtn.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                synchronized (childGallery) { childGallery.clear(); }
+                if (prefs != null) prefs.edit().remove("child_embs").apply();
+                lockedTrack = null; lockCandidateId = -1; lockConfirmCount = 0;
+                if (surfaceView instanceof AiOverlayView) ((AiOverlayView) surfaceView).childBox = null;
+                log("Wajah anak dihapus dari galeri.");
+                updateChildBtns();
+                return true;
+            }
+        });
+        LinearLayout.LayoutParams enrollParams = new LinearLayout.LayoutParams(0, dp(44), 1);
+        enrollParams.leftMargin = dp(8);
+        enrollBtn.setLayoutParams(enrollParams);
+        childRow.addView(childBtn);
+        childRow.addView(enrollBtn);
+        addSpaced(body, childRow, 8);
+
         // Log debug di balik toggle agar tampilan utama bersih; isi log
         // tetap ditulis ke TextView + file sample.log seperti sebelumnya.
         logTv = new TextView(this);
@@ -553,6 +623,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         // Video TIDAK di dalam ScrollView: surface GLSurfaceView yang ikut
         // scroll/auto-scrollsulit rusak dan native render bisa crash.
         setContentView(root);
+        loadChildGallery();
+        updateChildBtns();
 
         hUser = FunSDK.GetId(hUser, this);
         log("GetId -> hUser=" + hUser);
@@ -732,6 +804,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // (attr hanya dipasang MonitorActivity.aa saat layout single-window
             // berubah). Fluency dipasang handler 5517 asli (MediaSetFluency 3):
             log("MediaSetFluency(3) ret=" + FunSDK.MediaSetFluency(ph, 3, 0));
+            updateSoundBtn();
+            if (soundOn) {
+                log("MediaSetSound(100) ret=" + FunSDK.MediaSetSound(ph, 100, 0));
+            }
             lastFrameMs = System.currentTimeMillis();
             mainHandler.removeCallbacks(streamWatchdog);
             mainHandler.postDelayed(streamWatchdog, 3000);
@@ -753,6 +829,26 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 log("Snapshot file exists=" + out.exists() + " size=" + out.length());
             }
         }, 1000);
+    }
+
+    // Suara streaming CCTV -> speaker HP. Pola asli XMMediaPlayer:
+    // MediaSetSound(handle, 100, 0) = bunyi, (handle, 0, 0) = mute.
+    private void toggleSound() {
+        if (playerHandle < 0) {
+            log("Suara: belum ada player handle. Tekan Play dulu.");
+            return;
+        }
+        boolean target = !soundOn;
+        int r = FunSDK.MediaSetSound(playerHandle, target ? 100 : 0, 0);
+        log("MediaSetSound(" + (target ? 100 : 0) + ") ret=" + r);
+        if (r >= 0) {
+            soundOn = target;
+            updateSoundBtn();
+        }
+    }
+
+    private void updateSoundBtn() {
+        if (soundBtn != null) soundBtn.setText(soundOn ? "🔊 Suara CCTV: ON" : "🔊 Suara CCTV: OFF");
     }
 
     private void toggleRecord() {
@@ -805,6 +901,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // DrawNative bawaan GLSurfaceView20 di onDrawFrame yang sama.
     class AiOverlayView extends GLSurfaceView20 {
         volatile float[][] personBoxes = new float[0][];
+        volatile float[] childBox = null; // kotak anak terkunci (cyan)
         volatile float[][] tvBoxes = new float[0][];
         volatile float[][] motionBoxes = new float[0][];
         volatile float camVelX = 0f, camVelY = 0f; // kecepatan semu kamera (norm/dtk)
@@ -895,10 +992,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             float[][] tB = shifted(tvBoxes, sx, sy, ageBox);
             float[][] mB = shifted(motionBoxes, sx, sy, ageBox);
             drawBoxes(pB, 0.25f, 1.0f, 0.45f, 1.0f);
+            float[][] cB = childBox != null ? shifted(new float[][]{childBox}, sx, sy, ageBox) : null;
+            drawBoxes(cB, 0.1f, 0.9f, 1.0f, 1.0f);
             drawBoxes(tB, 0.85f, 0.5f, 1.0f, 1.0f);
             drawBoxes(mB, 1.0f, 0.6f, 0.15f, 1.0f);
             if (z != null) drawBoxes(new float[][]{z}, 0.3f, 0.6f, 1.0f, 1.0f);
             drawLabels(pB, "orang");
+            if (cB != null) drawLabels(cB, "ANAK");
             drawLabels(tB, "TV");
             drawLabels(mB, "gerak");
         }
@@ -1210,6 +1310,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 ovp.camVelX = camVelX;
                 ovp.camVelY = camVelY;
             }
+            if (childLockEnabled || enrollArmed) updateChildLock(bmp, persons);
             long nowBoxLog = System.currentTimeMillis();
             if (nowBoxLog - lastBoxLogMs > 1000) {
                 lastBoxLogMs = nowBoxLog;
@@ -1244,6 +1345,474 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
     }
 
+    // ------------------------------------------------- kunci anak (wajah)
+    // SCRFD det_2.5g (input 640, mean 127.5, std 128, pad hitam kiri-atas)
+    // + ArcFace w600k_mbf (align 112x112 dari 5 landmark SCRFD, embedding
+    // 512-d dinormalisasi; cosine = kemiripan). Port dari kode referensi
+    // yakhyo/face-reidentification (distance2bbox/distance2kps, NMS 0.4,
+    // template landmark ArcFace standar).
+    private static class FaceDet {
+        float x1, y1, x2, y2, score; // ternormalisasi terhadap bmp
+        float[] kps = new float[10]; // 5 titik (x,y) ternormalisasi
+        float[] emb; // 512-d ternormalisasi, null bila gagal
+    }
+
+    private byte[] readAssetBytes(String path) throws IOException {
+        InputStream in = getAssets().open(path);
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        in.close();
+        return bos.toByteArray();
+    }
+
+    private OrtSession ensureFaceSessions() {
+        synchronized (faceLock) {
+            if (faceDetSession != null || faceFailed) return faceDetSession;
+            try {
+                if (aiEnv == null) aiEnv = OrtEnvironment.getEnvironment();
+                if (faceDetSession == null) {
+                    byte[] db = readAssetBytes("models/det_2.5g.onnx");
+                    OrtSession.SessionOptions o1 = new OrtSession.SessionOptions();
+                    o1.setIntraOpNumThreads(3);
+                    faceDetSession = aiEnv.createSession(db, o1);
+                    log("FACE: SCRFD dimuat (" + db.length + " byte) outputs="
+                            + faceDetSession.getOutputInfo().size());
+                }
+                if (arcSession == null) {
+                    byte[] ab = readAssetBytes("models/w600k_mbf.onnx");
+                    OrtSession.SessionOptions o2 = new OrtSession.SessionOptions();
+                    o2.setIntraOpNumThreads(2);
+                    arcSession = aiEnv.createSession(ab, o2);
+                    log("FACE: ArcFace dimuat (" + ab.length + " byte)");
+                }
+            } catch (Throwable th) {
+                faceFailed = true;
+                log("FACE: gagal memuat model wajah (" + th + ")");
+            }
+            return faceDetSession;
+        }
+    }
+
+    private float[] outputFloats(OrtSession.Result result, int idx) throws Exception {
+        OnnxTensor t = (OnnxTensor) result.get(idx);
+        java.nio.FloatBuffer fb = t.getFloatBuffer();
+        float[] arr = new float[fb.remaining()];
+        fb.get(arr);
+        return arr;
+    }
+
+    private ArrayList<FaceDet> detectFaces(Bitmap bmp) {
+        ArrayList<FaceDet> out = new ArrayList<FaceDet>();
+        if (ensureFaceSessions() == null || faceFailed) return out;
+        try {
+            final int S = 640;
+            int bw = bmp.getWidth(), bh = bmp.getHeight();
+            float scale = (float) S / Math.max(bw, bh);
+            int nw = Math.max(1, Math.round(bw * scale));
+            int nh = Math.max(1, Math.round(bh * scale));
+            float scaleX = nw / (float) bw, scaleY = nh / (float) bh;
+            Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
+            Bitmap canvas = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888);
+            canvas.eraseColor(0xFF000000);
+            new Canvas(canvas).drawBitmap(scaled, 0, 0, null);
+            if (scaled != bmp) scaled.recycle();
+            int[] px = new int[S * S];
+            canvas.getPixels(px, 0, S, 0, 0, S, S);
+            canvas.recycle();
+            float[] data = new float[S * S * 3];
+            for (int i = 0; i < px.length; i++) {
+                int p = px[i];
+                data[i] = (((p >> 16) & 0xFF) - 127.5f) / 128f;
+                data[S * S + i] = (((p >> 8) & 0xFF) - 127.5f) / 128f;
+                data[2 * S * S + i] = ((p & 0xFF) - 127.5f) / 128f;
+            }
+            OnnxTensor input = OnnxTensor.createTensor(aiEnv,
+                    java.nio.FloatBuffer.wrap(data), new long[]{1, 3, S, S});
+            OrtSession.Result result = null;
+            try {
+                String inName = faceDetSession.getInputInfo().keySet().iterator().next();
+                synchronized (faceDetSession) {
+                    result = faceDetSession.run(Collections.singletonMap(inName, input));
+                }
+                if (result.size() < 9) {
+                    log("FACE: SCRFD outputs=" + result.size() + " (harap 9)");
+                    return out;
+                }
+                int[] strides = {8, 16, 32};
+                ArrayList<FaceDet> cand = new ArrayList<FaceDet>();
+                for (int si = 0; si < 3; si++) {
+                    int stride = strides[si];
+                    int cells = (S / stride) * (S / stride);
+                    int anchors = cells * 2;
+                    float[] scores = outputFloats(result, si);
+                    float[] bboxP = outputFloats(result, si + 3);
+                    float[] kpsP = outputFloats(result, si + 6);
+                    if (scores.length < anchors || bboxP.length < anchors * 4 || kpsP.length < anchors * 10) {
+                        log("FACE: bentuk output SCRFD tak sesuai stride=" + stride
+                                + " scores=" + scores.length + " bbox=" + bboxP.length + " kps=" + kpsP.length);
+                        return out;
+                    }
+                    int gw = S / stride;
+                    for (int a = 0; a < anchors; a++) {
+                        float sc = scores[a];
+                        if (sc < 0.45f) continue;
+                        int cell = a / 2;
+                        float pxC = (cell % gw) * stride;
+                        float pyC = (cell / gw) * stride;
+                        FaceDet f = new FaceDet();
+                        f.x1 = (pxC - bboxP[a * 4] * stride) / scaleX / bw;
+                        f.y1 = (pyC - bboxP[a * 4 + 1] * stride) / scaleY / bh;
+                        f.x2 = (pxC + bboxP[a * 4 + 2] * stride) / scaleX / bw;
+                        f.y2 = (pyC + bboxP[a * 4 + 3] * stride) / scaleY / bh;
+                        for (int k = 0; k < 5; k++) {
+                            f.kps[k * 2] = (pxC + kpsP[a * 10 + k * 2] * stride) / scaleX / bw;
+                            f.kps[k * 2 + 1] = (pyC + kpsP[a * 10 + k * 2 + 1] * stride) / scaleY / bh;
+                        }
+                        f.score = sc;
+                        if (f.x2 - f.x1 < 0.02f || f.y2 - f.y1 < 0.02f) continue;
+                        cand.add(f);
+                    }
+                }
+                cand.sort((x, y) -> Float.compare(y.score, x.score));
+                for (FaceDet f : cand) {
+                    boolean dup = false;
+                    float[] fb = new float[]{f.x1, f.y1, f.x2, f.y2, f.score};
+                    for (FaceDet k : out) {
+                        if (boxIou(fb, new float[]{k.x1, k.y1, k.x2, k.y2, k.score}) > 0.4f) { dup = true; break; }
+                    }
+                    if (!dup) out.add(f);
+                    if (out.size() >= 6) break;
+                }
+            } finally {
+                if (result != null) result.close();
+                input.close();
+            }
+        } catch (Throwable th) {
+            log("FACE detect error: " + th);
+        }
+        return out;
+    }
+
+    // Transformasi similarity src(5 landmark piksel) -> template ArcFace 112.
+    private static float[] similarityToArcFace(float[][] src) {
+        float[][] ref = {
+            {38.2946f, 51.6963f}, {73.5318f, 51.5014f}, {56.0252f, 71.7366f},
+            {41.5493f, 92.3655f}, {70.7299f, 92.2041f}
+        };
+        float csx = 0, csy = 0, cdx = 0, cdy = 0;
+        for (int i = 0; i < 5; i++) { csx += src[i][0]; csy += src[i][1]; cdx += ref[i][0]; cdy += ref[i][1]; }
+        csx /= 5; csy /= 5; cdx /= 5; cdy /= 5;
+        float sxx = 0, na = 0, nb = 0;
+        for (int i = 0; i < 5; i++) {
+            float xs = src[i][0] - csx, ys = src[i][1] - csy;
+            float xd = ref[i][0] - cdx, yd = ref[i][1] - cdy;
+            sxx += xs * xs + ys * ys;
+            na += xs * xd + ys * yd;
+            nb += xs * yd - ys * xd;
+        }
+        if (sxx < 1e-6f) return null;
+        float a = na / sxx, b = nb / sxx;
+        float tx = cdx - (a * csx - b * csy);
+        float ty = cdy - (b * csx + a * csy);
+        return new float[]{a, -b, tx, b, a, ty, 0f, 0f, 1f};
+    }
+
+    private float[] faceEmbedding(Bitmap bmp, FaceDet f) {
+        if (arcSession == null || faceFailed) return null;
+        try {
+            int bw = bmp.getWidth(), bh = bmp.getHeight();
+            float[][] lm = new float[5][2];
+            for (int k = 0; k < 5; k++) { lm[k][0] = f.kps[k * 2] * bw; lm[k][1] = f.kps[k * 2 + 1] * bh; }
+            float[] mv = similarityToArcFace(lm);
+            if (mv == null) return null;
+            Bitmap aligned = Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888);
+            aligned.eraseColor(0xFF000000);
+            Matrix m = new Matrix();
+            m.setValues(mv);
+            Canvas cv = new Canvas(aligned);
+            cv.setMatrix(m);
+            Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+            cv.drawBitmap(bmp, 0, 0, paint);
+            int[] px = new int[112 * 112];
+            aligned.getPixels(px, 0, 112, 0, 0, 112, 112);
+            aligned.recycle();
+            float[] data = new float[112 * 112 * 3];
+            for (int i = 0; i < px.length; i++) {
+                int p = px[i];
+                data[i] = (((p >> 16) & 0xFF) - 127.5f) / 127.5f;
+                data[112 * 112 + i] = (((p >> 8) & 0xFF) - 127.5f) / 127.5f;
+                data[2 * 112 * 112 + i] = ((p & 0xFF) - 127.5f) / 127.5f;
+            }
+            OnnxTensor input = OnnxTensor.createTensor(aiEnv,
+                    java.nio.FloatBuffer.wrap(data), new long[]{1, 3, 112, 112});
+            OrtSession.Result result = null;
+            try {
+                String inName = arcSession.getInputInfo().keySet().iterator().next();
+                synchronized (arcSession) {
+                    result = arcSession.run(Collections.singletonMap(inName, input));
+                }
+                float[] emb = outputFloats(result, 0);
+                if (emb.length != 512) {
+                    log("FACE: embedding ArcFace len=" + emb.length + " (harap 512)");
+                    return null;
+                }
+                float norm = 0;
+                for (float v : emb) norm += v * v;
+                norm = (float) Math.sqrt(norm);
+                if (norm < 1e-6f) return null;
+                for (int i = 0; i < emb.length; i++) emb[i] /= norm;
+                return emb;
+            } finally {
+                if (result != null) result.close();
+                input.close();
+            }
+        } catch (Throwable th) {
+            log("FACE embedding error: " + th);
+            return null;
+        }
+    }
+
+    private static float cosineSim(float[] a, float[] b) {
+        int n = Math.min(a.length, b.length);
+        float dot = 0, na = 0, nb = 0;
+        for (int i = 0; i < n; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
+        float den = (float) Math.sqrt(na * nb);
+        return den > 1e-9f ? dot / den : -1f;
+    }
+
+    private float matchChildGallery(float[] emb) {
+        synchronized (childGallery) {
+            float best = -1f;
+            for (float[] g : childGallery) best = Math.max(best, cosineSim(emb, g));
+            return best;
+        }
+    }
+
+    private void saveChildGallery() {
+        if (prefs == null) return;
+        StringBuilder sb = new StringBuilder();
+        synchronized (childGallery) {
+            for (float[] g : childGallery) {
+                if (sb.length() > 0) sb.append(';');
+                for (int i = 0; i < g.length; i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(String.format(java.util.Locale.US, "%.4f", g[i]));
+                }
+            }
+        }
+        prefs.edit().putString("child_embs", sb.toString()).apply();
+    }
+
+    private void loadChildGallery() {
+        synchronized (childGallery) { childGallery.clear(); }
+        if (prefs == null) return;
+        String s = prefs.getString("child_embs", "");
+        if (s == null || s.length() == 0) return;
+        try {
+            for (String part : s.split(";")) {
+                String[] tok = part.split(",");
+                if (tok.length != 512) continue;
+                float[] e = new float[512];
+                float norm = 0;
+                for (int i = 0; i < 512; i++) { e[i] = Float.parseFloat(tok[i]); norm += e[i] * e[i]; }
+                norm = (float) Math.sqrt(norm);
+                if (norm < 1e-6f) continue;
+                for (int i = 0; i < 512; i++) e[i] /= norm;
+                synchronized (childGallery) { childGallery.add(e); }
+            }
+            synchronized (childGallery) {
+                if (!childGallery.isEmpty()) log("FACE: galeri anak termuat " + childGallery.size() + " sampel");
+            }
+        } catch (Throwable th) {
+            log("FACE: galeri anak rusak (" + th + ")");
+        }
+    }
+
+    private void updateChildBtns() {
+        int n;
+        synchronized (childGallery) { n = childGallery.size(); }
+        if (childBtn != null) childBtn.setText(childLockEnabled ? "Kunci Anak: ON" : "Kunci Anak: OFF");
+        if (enrollBtn != null) {
+            enrollBtn.setText(enrollArmed ? "Menunggu wajah anak…"
+                    : (n > 0 ? "Tambah Wajah Anak (" + n + ")" : "Daftarkan Wajah Anak"));
+        }
+    }
+
+    private void toggleChildLock() {
+        childLockEnabled = !childLockEnabled;
+        if (childLockEnabled) {
+            int n;
+            synchronized (childGallery) { n = childGallery.size(); }
+            if (n == 0) {
+                enrollArmed = true;
+                log("Kunci Anak ON: belum ada wajah terdaftar — arahkan wajah anak ke kamera untuk daftar.");
+            } else {
+                log("Kunci Anak ON: mencari wajah anak di antara orang terdeteksi…");
+            }
+        } else {
+            enrollArmed = false;
+            lockedTrack = null;
+            lockCandidateId = -1;
+            lockConfirmCount = 0;
+            stopFollowMove();
+            if (surfaceView instanceof AiOverlayView) ((AiOverlayView) surfaceView).childBox = null;
+            log("Kunci Anak OFF.");
+        }
+        updateChildBtns();
+    }
+
+    // Dipanggil dari thread AI tiap snapshot saat kunci/daftar aktif.
+    private void updateChildLock(Bitmap bmp, ArrayList<float[]> persons) {
+        ArrayList<FaceDet> faces = detectFaces(bmp);
+        for (FaceDet f : faces) {
+            if (f.emb == null) f.emb = faceEmbedding(bmp, f);
+        }
+        long now = curGrabMs;
+        // Pendaftaran: utamakan wajah pada kotak orang TERKECIL (anak,
+        // bukan ibu yang lebih besar/dekat kamera); wajah harus jelas
+        // (skor >=0.55) agar template-nya kuat. Fallback: wajah terbesar.
+        if (enrollArmed) {
+            FaceDet best = null;
+            float bestBoxH = Float.MAX_VALUE;
+            for (FaceDet f : faces) {
+                if (f.emb == null || f.score < 0.55f) continue;
+                float fcx0 = (f.x1 + f.x2) / 2f, fcy0 = (f.y1 + f.y2) / 2f;
+                for (int i = 0; i < persons.size(); i++) {
+                    float[] b = persons.get(i);
+                    if (fcx0 >= b[0] && fcx0 <= b[2] && fcy0 >= b[1] && fcy0 <= b[3]
+                            && (b[3] - b[1]) < bestBoxH) {
+                        bestBoxH = b[3] - b[1];
+                        best = f;
+                    }
+                }
+            }
+            if (best == null) {
+                float bestArea = 0;
+                for (FaceDet f : faces) {
+                    if (f.emb == null || f.score < 0.55f) continue;
+                    float area = (f.x2 - f.x1) * (f.y2 - f.y1);
+                    if (area > bestArea) { bestArea = area; best = f; }
+                }
+            }
+            if (best != null) {
+                int n;
+                synchronized (childGallery) {
+                    if (childGallery.size() >= 12) {
+                        n = -1;
+                    } else {
+                        childGallery.add(best.emb.clone());
+                        n = childGallery.size();
+                    }
+                }
+                if (n >= 0) {
+                    saveChildGallery();
+                    enrollArmed = false;
+                    log("ANAK TERDAFTAR sampel #" + n + " (skor wajah " + String.format("%.2f", best.score) + ")");
+                    mainHandler.post(() -> updateChildBtns());
+                } else {
+                    enrollArmed = false;
+                    log("FACE: galeri penuh (12 sampel). Tekan lama tombol wajah untuk reset.");
+                    mainHandler.post(() -> updateChildBtns());
+                }
+            }
+        }
+        boolean galleryEmpty;
+        synchronized (childGallery) { galleryEmpty = childGallery.isEmpty(); }
+        // Reset tanda wajah frame ini, lalu tugaskan tiap wajah ke SATU
+        // kotak orang: kotak terkecil yang memuat pusat wajah (ibu yang
+        // menggendong tidak ikut mengambil wajah bayi).
+        for (StableTrack tr : lastPublishedTracks) { tr.faceAssigned = false; tr.lastFaceSim = -1f; }
+        if (!galleryEmpty) {
+            for (FaceDet f : faces) {
+                if (f.emb == null) continue;
+                float fcx = (f.x1 + f.x2) / 2f, fcy = (f.y1 + f.y2) / 2f;
+                int pick = -1;
+                float pickArea = Float.MAX_VALUE;
+                for (int i = 0; i < persons.size() && i < lastPublishedTracks.size(); i++) {
+                    float[] b = persons.get(i);
+                    if (fcx >= b[0] - 0.02f && fcx <= b[2] + 0.02f && fcy >= b[1] - 0.02f && fcy <= b[3] + 0.02f) {
+                        float area = Math.max(0f, b[2] - b[0]) * Math.max(0f, b[3] - b[1]);
+                        if (area < pickArea) { pickArea = area; pick = i; }
+                    }
+                }
+                if (pick < 0) continue;
+                StableTrack tr = lastPublishedTracks.get(pick);
+                if (tr.faceAssigned) continue;
+                tr.faceAssigned = true;
+                tr.lastFaceSim = matchChildGallery(f.emb);
+                tr.lastFaceMs = now;
+            }
+        }
+        // Mesin status kunci.
+        if (childLockEnabled && !galleryEmpty) {
+            if (lockedTrack != null) {
+                int idx = lastPublishedTracks.indexOf(lockedTrack);
+                boolean alive = stableTracks.contains(lockedTrack);
+                boolean mismatch = idx >= 0 && lockedTrack.faceAssigned && lockedTrack.lastFaceSim < CHILD_SIM_UNLOCK;
+                if (!alive || idx < 0 || mismatch) {
+                    log("Kunci anak LEPAS (track=" + lockedTrack.id + (mismatch
+                            ? " wajah bukan anak sim=" + String.format("%.2f", lockedTrack.lastFaceSim)
+                            : " track hilang") + ")");
+                    lockedTrack = null;
+                    lockCandidateId = -1;
+                    lockConfirmCount = 0;
+                    followSmooth = null;
+                    followConfirm = 0;
+                }
+            }
+            if (lockedTrack == null) {
+                StableTrack best = null;
+                for (int i = 0; i < lastPublishedTracks.size(); i++) {
+                    StableTrack tr = lastPublishedTracks.get(i);
+                    if (tr.faceAssigned && tr.lastFaceSim >= CHILD_SIM_LOCK
+                            && (best == null || tr.lastFaceSim > best.lastFaceSim)) best = tr;
+                }
+                if (best != null) {
+                    // ID track bisa berganti antar-snapshot saat anak/PTZ
+                    // bergerak cepat: hitung konfirmasi dari wajah yang
+                    // cocok di frame berurutan, kunci ke track terbaik
+                    // terbaru. Sim sangat kuat (>=0.60) langsung kunci.
+                    lockCandidateId = best.id;
+                    lockConfirmCount = best.lastFaceSim >= 0.60f ? 2 : lockConfirmCount + 1;
+                    if (lockConfirmCount >= 2) {
+                        lockedTrack = best;
+                        followSmooth = null;
+                        followConfirm = 0;
+                        followVelX = 0f;
+                        followVelY = 0f;
+                        log("ANAK TERKUNCI track=" + best.id + " sim="
+                                + String.format("%.2f", best.lastFaceSim)
+                                + " — PTZ mengikuti anak ini saja bila Ikuti Bayi ON");
+                    }
+                } else {
+                    lockCandidateId = -1;
+                    lockConfirmCount = 0;
+                }
+            }
+        }
+        // Kotak anak untuk overlay + follow.
+        if (surfaceView instanceof AiOverlayView) {
+            AiOverlayView ov = (AiOverlayView) surfaceView;
+            float[] cb = null;
+            if (childLockEnabled && lockedTrack != null) {
+                int idx = lastPublishedTracks.indexOf(lockedTrack);
+                if (idx >= 0 && idx < persons.size()) cb = persons.get(idx).clone();
+            }
+            ov.childBox = cb;
+        }
+        if (now - lastFaceLogMs > 2000) {
+            lastFaceLogMs = now;
+            StringBuilder sb = new StringBuilder("FACE n=" + faces.size()
+                    + " kunci=" + (lockedTrack != null ? lockedTrack.id : -1));
+            for (StableTrack tr : lastPublishedTracks) {
+                if (tr.faceAssigned) sb.append(String.format(" [trk%d sim=%.2f]", tr.id, tr.lastFaceSim));
+            }
+            log(sb.toString());
+        }
+    }
+
     private static float clamp01(float v) {
         return Math.max(0f, Math.min(1f, v));
     }
@@ -1266,17 +1835,17 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // 4) output didedupe berdasarkan IoU (anti kotak ganda).
     private ArrayList<float[]> smoothPersons(ArrayList<float[]> dets, float[] camShift) {
         long now = curGrabMs;
-        float dtSec = 0.5f;
         for (StableTrack tr : stableTracks) {
             tr.box[0] += camShift[0]; tr.box[2] += camShift[0];
             tr.box[1] += camShift[1]; tr.box[3] += camShift[1];
         }
         boolean[] used = new boolean[dets.size()];
-        matchTracks(dets, used, true, now, dtSec);
-        matchTracks(dets, used, false, now, dtSec);
+        matchTracks(dets, used, true, now);
+        matchTracks(dets, used, false, now);
         for (int i = 0; i < dets.size(); i++) {
             if (used[i] || dets.get(i)[4] < 0.35f) continue;
             StableTrack tr = new StableTrack();
+            tr.id = nextTrackId++;
             tr.box = dets.get(i).clone();
             tr.seenMs = now;
             tr.hits = 1;
@@ -1287,31 +1856,32 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         java.util.Iterator<StableTrack> it = stableTracks.iterator();
         while (it.hasNext()) {
             StableTrack tr = it.next();
-            if (now - tr.seenMs > 2500) {
+            if (now - tr.seenMs > 1500) {
                 it.remove();
                 continue;
             }
             // Kotak terlalu kecil (foto/mainan kecil) tidak diterbitkan:
             // orang sungguhan dalam ruangan selalu jauh lebih besar.
             // Latch skor puncak: track hanya tampil setelah skor halusnya
-            // pernah >=0.50. Benda mirip-orang yang hanya mencapai ~0.4
+            // pernah >=0.58 dan masih >=0.45. Benda mirip-orang yang hanya mencapai ~0.5
             // (boneka di sepeda, tirai, foto) tidak pernah tampil, sedangkan
             // orang asli tetap tampil saat skornya turun sesaat (histeresis
             // anti-kedip di batas bawah 0.32).
             float bcx = (tr.box[0] + tr.box[2]) / 2f, bcy = (tr.box[1] + tr.box[3]) / 2f;
-            if (tr.peakScore >= 0.50f && tr.box[4] >= 0.32f
-                    && (tr.hits >= 2 || tr.box[4] >= 0.6f)
+            if (tr.peakScore >= 0.58f && tr.box[4] >= 0.45f
+                    && (tr.hits >= 2 || tr.box[4] >= 0.65f)
                     && bcx >= -0.05f && bcx <= 1.05f && bcy >= -0.05f && bcy <= 1.05f
                     && (tr.box[3] - tr.box[1]) >= 0.12f) pub.add(tr);
         }
         pub.sort((a, b) -> Float.compare(b.box[4], a.box[4]));
+        lastPublishedTracks.clear();
         ArrayList<float[]> out = new ArrayList<float[]>();
         for (StableTrack tr : pub) {
             boolean dup = false;
             int overlapCount = 0;
             for (float[] k : out) {
                 float biou = boxIou(tr.box, k);
-                if (biou > 0.4f) { dup = true; break; }
+                if (biou > 0.35f) { dup = true; break; }
                 if (biou > 0.15f) overlapCount++;
                 // Box parsial di dalam box utuh orang yang sama (mis.
                 // badan-atas bayi di dalam box full-body): IoU-nya kecil
@@ -1335,7 +1905,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 System.arraycopy(tr.box, 0, pb, 0, Math.min(5, tr.box.length));
                 pb[5] = tr.velX;
                 pb[6] = tr.velY;
-                float coast = Math.min(1.0f, (now - tr.seenMs) / 1000f);
+                float coast = Math.min(0.5f, (now - tr.seenMs) / 1000f);
                 if (coast > 0) {
                     pb[0] += tr.velX * coast; pb[2] += tr.velX * coast;
                     pb[1] += tr.velY * coast; pb[3] += tr.velY * coast;
@@ -1346,18 +1916,30 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     pb[qi] = Math.max(-0.10f, Math.min(1.10f, pb[qi]));
                 }
                 out.add(pb);
+                lastPublishedTracks.add(tr);
             }
         }
         return out;
     }
 
+    private static float trackDtSec(StableTrack tr, long now) {
+        if (tr.seenMs <= 0 || now <= tr.seenMs) return 0.5f;
+        return Math.max(0.2f, Math.min(2.5f, (now - tr.seenMs) / 1000f));
+    }
+
+    // Asosiasi global: semua pasangan (track x deteksi) diskor dengan
+    // biaya = jarak pusat prediksi + penalti beda ukuran - bonus IoU,
+    // lalu dipasangkan termurah dulu. Mencegah track yang diproses lebih
+    // dulu mengambil deteksi milik track lain (ID tertukar).
     private void matchTracks(ArrayList<float[]> dets, boolean[] used, boolean highStage,
-                             long now, float dtSec) {
-        for (StableTrack tr : stableTracks) {
-            float pcx = (tr.box[0] + tr.box[2]) / 2f + tr.velX * dtSec;
-            float pcy = (tr.box[1] + tr.box[3]) / 2f + tr.velY * dtSec;
-            int best = -1;
-            float bd = Float.MAX_VALUE;
+                             long now) {
+        ArrayList<float[]> pairs = new ArrayList<float[]>(); // [cost, trIdx, detIdx]
+        for (int ti = 0; ti < stableTracks.size(); ti++) {
+            StableTrack tr = stableTracks.get(ti);
+            float dt = trackDtSec(tr, now);
+            float pcx = (tr.box[0] + tr.box[2]) / 2f + tr.velX * dt;
+            float pcy = (tr.box[1] + tr.box[3]) / 2f + tr.velY * dt;
+            float tArea = Math.max(1e-6f, (tr.box[2] - tr.box[0]) * (tr.box[3] - tr.box[1]));
             for (int i = 0; i < dets.size(); i++) {
                 if (used[i]) continue;
                 float[] d = dets.get(i);
@@ -1365,38 +1947,48 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 if (isHigh != highStage) continue;
                 float dcx = (d[0] + d[2]) / 2f, dcy = (d[1] + d[3]) / 2f;
                 float dist = (float) Math.hypot(dcx - pcx, dcy - pcy);
-                if (dist < bd) { bd = dist; best = i; }
+                float iou = boxIou(tr.box, d);
+                boolean gate = highStage ? (dist < 0.25f || iou > 0.15f)
+                                         : (dist < 0.20f || iou > 0.20f);
+                if (!gate) continue;
+                float dArea = Math.max(1e-6f, (d[2] - d[0]) * (d[3] - d[1]));
+                float sizePen = (float) Math.abs(Math.log(dArea / tArea));
+                pairs.add(new float[]{dist + 0.15f * sizePen - 0.10f * iou, ti, i});
             }
-            if (best >= 0 && bd < (highStage ? 0.30f : 0.35f)) {
-                used[best] = true;
-                float[] d = dets.get(best);
-                float prevCx = (tr.box[0] + tr.box[2]) / 2f;
-                float prevCy = (tr.box[1] + tr.box[3]) / 2f;
-                // Adaptif: objek diam dihaluskan kuat (anti jitter),
-                // objek bergerak tetap responsif.
-                float spd = (float) Math.hypot(tr.velX, tr.velY);
-                float alpha = highStage ? (spd < 0.08f ? 0.10f : 0.35f)
-                                        : (spd < 0.08f ? 0.08f : 0.3f);
-                float ncx = (d[0] + d[2]) / 2f, ncy = (d[1] + d[3]) / 2f;
-                float cdist = (float) Math.hypot(ncx - prevCx, ncy - prevCy);
-                // Diam: bekukan koordinat bila pusat praktis tidak bergerak
-                // (sisa pergeseran hanya jitter deteksi; ambang kecepatan
-                // dilonggarkan karena estimasi kecepatan sendiri berisik).
-                boolean frozen = spd < 0.08f && cdist < 0.06f;
-                if (!frozen && cdist >= 0.01f) {
-                    for (int k = 0; k < 4; k++) tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
-                }
-                tr.box[4] = (1 - alpha) * tr.box[4] + alpha * d[4];
-                if (tr.box[4] > tr.peakScore) tr.peakScore = tr.box[4];
-                if (highStage) tr.hits++;
-                tr.seenMs = now;
-                if (dtSec > 0.05f) {
-                    float nvx = ((d[0] + d[2]) / 2f - prevCx) / dtSec;
-                    float nvy = ((d[1] + d[3]) / 2f - prevCy) / dtSec;
-                    tr.velX = 0.7f * tr.velX + 0.3f * clampVel(nvx);
-                    tr.velY = 0.7f * tr.velY + 0.3f * clampVel(nvy);
-                }
+        }
+        pairs.sort((a, b) -> Float.compare(a[0], b[0]));
+        boolean[] trUsed = new boolean[stableTracks.size()];
+        for (float[] p : pairs) {
+            int ti = (int) p[1], di = (int) p[2];
+            if (used[di] || trUsed[ti]) continue;
+            used[di] = true;
+            trUsed[ti] = true;
+            StableTrack tr = stableTracks.get(ti);
+            float[] d = dets.get(di);
+            float dt = trackDtSec(tr, now);
+            float prevCx = (tr.box[0] + tr.box[2]) / 2f;
+            float prevCy = (tr.box[1] + tr.box[3]) / 2f;
+            // Tanpa "freeze": bayi merangkak pelan tetap harus diikuti
+            // (freeze lama membuat kotak tertinggal dari orangnya).
+            // Alpha menjaga jitter deteksi tanpa lag berlebihan.
+            float spd = (float) Math.hypot(tr.velX, tr.velY);
+            float alpha = highStage ? (spd < 0.08f ? 0.35f : 0.55f)
+                                    : (spd < 0.08f ? 0.25f : 0.40f);
+            float ncx = (d[0] + d[2]) / 2f, ncy = (d[1] + d[3]) / 2f;
+            float cdist = (float) Math.hypot(ncx - prevCx, ncy - prevCy);
+            if (cdist >= 0.005f) {
+                for (int k = 0; k < 4; k++) tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
             }
+            tr.box[4] = (1 - alpha) * tr.box[4] + alpha * d[4];
+            if (tr.box[4] > tr.peakScore) tr.peakScore = tr.box[4];
+            if (highStage) tr.hits++;
+            if (dt > 0.2f && cdist >= 0.01f) {
+                float nvx = ((d[0] + d[2]) / 2f - prevCx) / dt;
+                float nvy = ((d[1] + d[3]) / 2f - prevCy) / dt;
+                tr.velX = 0.6f * tr.velX + 0.4f * clampVel(nvx);
+                tr.velY = 0.6f * tr.velY + 0.4f * clampVel(nvy);
+            }
+            tr.seenMs = now;
         }
     }
 
@@ -1803,6 +2395,23 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         long now = System.currentTimeMillis();
         float[][] src = (surfaceView instanceof AiOverlayView)
                 ? ((AiOverlayView) surfaceView).personBoxes : null;
+        if (childLockEnabled) {
+            // Terkunci ke anak: ikuti hanya kotak anak. Belum terkunci /
+            // anak hilang: berhenti, jangan mengikuti orang lain (ibu).
+            float[] cb = (surfaceView instanceof AiOverlayView)
+                    ? ((AiOverlayView) surfaceView).childBox : null;
+            if (cb == null) {
+                followConfirm = 0;
+                followSmooth = null;
+                followVelX = 0f;
+                followVelY = 0f;
+                followPendingType = -1;
+                followPendingCount = 0;
+                stopFollowMove();
+                return;
+            }
+            src = new float[][]{cb};
+        }
         float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
         int cnt = 0;
         if (src != null) {
@@ -2188,6 +2797,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
         try {
             if (playerHandle >= 0) {
+                if (soundOn) FunSDK.MediaSetSound(playerHandle, 0, 0);
                 FunSDK.MediaStop(playerHandle);
                 playerHandle = -1;
             }

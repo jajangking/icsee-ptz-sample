@@ -34,6 +34,7 @@ public class FunSDK {
     public static native int MediaSetPlayViewAttr(int i10, Object obj, String str);
     public static native int SetIntAttr(int i10, int i11, int i12);
     public static native int MediaSetFluency(int i10, int i11, int i12);
+    public static native int MediaSetSound(int i10, int i11, int i12);
     public static native int MediaSnapImage(int i10, String str, int i11);
     public static native int MediaStartRecord(int i10, String str, int i11);
     public static native int MediaStopRecord(int i10, int i11);

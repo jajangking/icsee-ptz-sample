@@ -30,6 +30,7 @@ cp "$ROOT/third_party/onnxruntime/libonnxruntime.so" \
    "$STAGE/lib/arm64-v8a/"
 mkdir -p "$STAGE/assets/models"
 cp "$ROOT/third_party/onnx/yolo11_bayi.onnx" "$STAGE/assets/models/"
+cp "$ROOT/third_party/face/det_2.5g.onnx" "$ROOT/third_party/face/w600k_mbf.onnx" "$STAGE/assets/models/"
 
 echo "== compile stub (hanya untuk javac/d8 --lib) =="
 find src/stub -name '*.java' > "$BUILD/stub.list"
