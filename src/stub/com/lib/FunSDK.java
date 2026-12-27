@@ -35,6 +35,12 @@ public class FunSDK {
     public static native int SetIntAttr(int i10, int i11, int i12);
     public static native int MediaSetFluency(int i10, int i11, int i12);
     public static native int MediaSetSound(int i10, int i11, int i12);
+
+    // Voice talk (push-to-talk): DevStarTalk mengembalikan handle,
+    // DevSendTalkData mengirim PCM mentah, DevStopTalk(handle) berhenti.
+    public static native int DevStarTalk(int i10, String str, int i11, int i12, int i13);
+    public static native int DevSendTalkData(String str, byte[] bArr, int i10);
+    public static native void DevStopTalk(int i10);
     public static native int MediaSnapImage(int i10, String str, int i11);
     public static native int MediaStartRecord(int i10, String str, int i11);
     public static native int MediaStopRecord(int i10, int i11);

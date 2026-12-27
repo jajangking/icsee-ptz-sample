@@ -1,7 +1,9 @@
 package sample.ptzsample;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -13,6 +15,9 @@ import android.graphics.drawable.StateListDrawable;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
 import android.opengl.GLUtils;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -106,6 +111,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private Button recordBtn;
     private Button soundBtn;
     private boolean soundOn = false; // suara live CCTV (speaker HP), bukan talk mic
+    // Push-to-talk: mic HP -> speaker kamera (DevStarTalk/PCM/DevStopTalk).
+    private Button talkBtn;
+    private volatile boolean talking = false;
+    private boolean pendingTalk = false;
+    private int talkHandle = -1;
+    private AudioRecord talkRecorder = null;
+    private Thread talkThread = null;
     private String playingDevId = "";
     private int lastPtzType = -1;
     private int lastPtzSpeed = 1;
@@ -468,11 +480,34 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         row.addView(recordBtn);
         addSpaced(body, row, 8);
 
+        LinearLayout voiceRow = new LinearLayout(this);
         soundBtn = prettyButton("🔊 Suara CCTV: OFF", C_BTN_SECONDARY, 14, 48);
         soundBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { toggleSound(); }
         });
-        addSpaced(body, soundBtn, 8);
+        soundBtn.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1));
+        talkBtn = prettyButton("🎤 Tahan Bicara", C_BTN_SECONDARY, 14, 48);
+        LinearLayout.LayoutParams talkParams = new LinearLayout.LayoutParams(0, dp(48), 1);
+        talkParams.leftMargin = dp(8);
+        talkBtn.setLayoutParams(talkParams);
+        talkBtn.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    startTalk();
+                    v.setPressed(true);
+                    return true;
+                } else if (e.getAction() == MotionEvent.ACTION_UP
+                        || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                    stopTalk();
+                    v.setPressed(false);
+                    return true;
+                }
+                return false;
+            }
+        });
+        voiceRow.addView(soundBtn);
+        voiceRow.addView(talkBtn);
+        addSpaced(body, voiceRow, 8);
 
         LinearLayout aiRow = new LinearLayout(this);
         aiToggleBtn = prettyButton("Deteksi AI: ON", C_BTN_SECONDARY, 13, 44);
@@ -849,6 +884,122 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
 
     private void updateSoundBtn() {
         if (soundBtn != null) soundBtn.setText(soundOn ? "🔊 Suara CCTV: ON" : "🔊 Suara CCTV: OFF");
+    }
+
+    // Push-to-talk: tahan tombol = mic HP -> speaker kamera (Ciamis).
+    // DevStarTalk(hUser, devSN, supportIpcTalk=0, channel=0, seq=0)
+    // mengembalikan handle; kirim PCM 16-bit mono 8000Hz mentah via
+    // DevSendTalkData(devSN, bytes, len); DevStopTalk(handle) berhenti.
+    // Hasil start dikonfirmasi juga lewat pesan SDK (EMSG_DEV_START_TALK,
+    // arg1>=0 sukses) yang tercatat di log SDK msg.
+    private void startTalk() {
+        if (talking) return;
+        if (playerHandle < 0) {
+            log("Bicara: tekan Play Live dulu.");
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingTalk = true;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 77);
+            log("Bicara: meminta izin RECORD_AUDIO...");
+            return;
+        }
+        final String dev = devId();
+        if (dev.length() == 0) {
+            log("Bicara: Device SN kosong.");
+            return;
+        }
+        final int handle = FunSDK.DevStarTalk(hUser, dev, 0, 0, 0);
+        log("DevStarTalk ret/handle=" + handle);
+        if (handle < 0) {
+            log("Bicara: gagal memulai sesi talk (lihat pesan SDK di log).");
+            return;
+        }
+        talkHandle = handle;
+        // Redam playback speaker HP selama bicara agar tidak feedback
+        // (suara speaker HP tertangkap mic -> balik ke kamera).
+        if (soundOn && playerHandle >= 0) {
+            FunSDK.MediaSetSound(playerHandle, 0, 0);
+        }
+        talking = true;
+        talkBtn.setText("🎤 Bicara… (lepas utk stop)");
+        talkThread = new Thread(new Runnable() {
+            @Override public void run() {
+                talkCaptureLoop(dev, handle);
+            }
+        }, "talk-capture");
+        talkThread.start();
+    }
+
+    private void talkCaptureLoop(String dev, int handle) {
+        int minBuf = AudioRecord.getMinBufferSize(8000,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+        AudioRecord rec = new AudioRecord(MediaRecorder.AudioSource.MIC, 8000,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                Math.max(minBuf, 640));
+        talkRecorder = rec;
+        byte[] buf = new byte[320]; // 160 sampel = 20 ms @8kHz
+        int chunks = 0;
+        try {
+            if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                log("Bicara: AudioRecord gagal init state=" + rec.getState());
+                return;
+            }
+            rec.startRecording();
+            log("Bicara: mic merekam, mengirim PCM ke " + dev);
+            while (talking) {
+                int n = rec.read(buf, 0, buf.length);
+                if (n > 0) {
+                    int r = FunSDK.DevSendTalkData(dev, buf, n);
+                    chunks++;
+                    if (chunks == 1 || chunks % 100 == 0) {
+                        log("DevSendTalkData chunk=" + chunks + " len=" + n + " ret=" + r);
+                    }
+                }
+            }
+        } catch (Throwable th) {
+            log("Bicara: capture error " + th);
+        } finally {
+            try { rec.stop(); } catch (Throwable ignored) {}
+            try { rec.release(); } catch (Throwable ignored) {}
+            talkRecorder = null;
+            try { FunSDK.DevStopTalk(handle); } catch (Throwable ignored) {}
+            talkHandle = -1;
+            log("Bicara: sesi selesai chunks=" + chunks);
+            mainHandler.post(new Runnable() {
+                @Override public void run() {
+                    talking = false;
+                    if (talkBtn != null) talkBtn.setText("🎤 Tahan Bicara");
+                    if (soundOn && playerHandle >= 0) {
+                        int r = FunSDK.MediaSetSound(playerHandle, 100, 0);
+                        log("MediaSetSound restore ret=" + r);
+                    }
+                }
+            });
+        }
+    }
+
+    private void stopTalk() {
+        if (!talking) return;
+        talking = false;
+        AudioRecord rec = talkRecorder;
+        if (rec != null) {
+            try { rec.stop(); } catch (Throwable ignored) {}
+        }
+        log("Bicara: lepas tombol, menghentikan sesi...");
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 77) {
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            log("Bicara: izin RECORD_AUDIO " + (granted ? "diberikan" : "ditolak"));
+            pendingTalk = false;
+        }
     }
 
     private void toggleRecord() {
@@ -2786,6 +2937,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // App asli stop di pause (XMMediaPlayer.u). Restart otomatis terjadi
     // di surfaceChanged bila playRequested.
     private void stopPlayer() {
+        stopTalk();
         stopFollowMove();
         followSmooth = null;
         mainHandler.removeCallbacks(streamWatchdog);
