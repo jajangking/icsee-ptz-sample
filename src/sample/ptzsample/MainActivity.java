@@ -62,6 +62,18 @@ import ai.onnxruntime.OnnxTensor;
 import ai.onnxruntime.OrtEnvironment;
 import ai.onnxruntime.OrtSession;
 
+import com.google.mediapipe.framework.image.BitmapImageBuilder;
+import com.google.mediapipe.framework.image.MPImage;
+import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
+import com.google.mediapipe.tasks.core.BaseOptions;
+import com.google.mediapipe.tasks.vision.core.RunningMode;
+import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker;
+import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult;
+import com.google.mediapipe.tasks.vision.imageembedder.ImageEmbedder;
+import com.google.mediapipe.tasks.vision.imageembedder.ImageEmbedderResult;
+import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker;
+import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarkerResult;
+
 import java.util.Collections;
 
 /**
@@ -193,14 +205,16 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile boolean childLockEnabled = false;
     private volatile boolean enrollArmed = false;
     private final Object faceLock = new Object();
-    private OrtSession faceDetSession, arcSession;
+    private PoseLandmarker poseLandmarker;
+    private FaceLandmarker faceLandmarker;
+    private ImageEmbedder imageEmbedder;
     private volatile boolean faceFailed = false;
     private final ArrayList<float[]> childGallery = new ArrayList<float[]>();
     private volatile StableTrack lockedTrack = null;
     private int lockCandidateId = -1, lockConfirmCount = 0;
     private long lastFaceLogMs = 0;
-    private static final float CHILD_SIM_LOCK = 0.45f;
-    private static final float CHILD_SIM_UNLOCK = 0.20f;
+    private static final float CHILD_SIM_LOCK = 0.42f; // SFace: threshold match OpenCV 0.363
+    private static final float CHILD_SIM_UNLOCK = 0.25f;
     private final ArrayList<StableTrack> stableTracks = new ArrayList<StableTrack>();
     private float[] prevGray = null; // frame abu 160x90 sebelumnya (motion)
     private volatile long curGrabMs = 0;
@@ -614,7 +628,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         enrollBtn.setOnLongClickListener(new View.OnLongClickListener() {
             @Override public boolean onLongClick(View v) {
                 synchronized (childGallery) { childGallery.clear(); }
-                if (prefs != null) prefs.edit().remove("child_embs").apply();
+                if (prefs != null) prefs.edit().remove("child_embs_mp").apply();
                 lockedTrack = null; lockCandidateId = -1; lockConfirmCount = 0;
                 if (surfaceView instanceof AiOverlayView) ((AiOverlayView) surfaceView).childBox = null;
                 log("Wajah anak dihapus dari galeri.");
@@ -1518,35 +1532,47 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         return bos.toByteArray();
     }
 
-    private OrtSession ensureFaceSessions() {
+    private boolean ensureMediaPipe() {
         synchronized (faceLock) {
-            if (faceDetSession != null || faceFailed) return faceDetSession;
+            if (poseLandmarker != null || faceFailed) return poseLandmarker != null;
             try {
-                if (aiEnv == null) aiEnv = OrtEnvironment.getEnvironment();
-                if (faceDetSession == null) {
-                    byte[] db = readAssetBytes("models/det_2.5g.onnx");
-                    OrtSession.SessionOptions o1 = new OrtSession.SessionOptions();
-                    o1.setIntraOpNumThreads(3);
-                    faceDetSession = aiEnv.createSession(db, o1);
-                    log("FACE: SCRFD dimuat (" + db.length + " byte) outputs="
-                            + faceDetSession.getOutputInfo().size());
-                }
-                if (arcSession == null) {
-                    byte[] ab = readAssetBytes("models/w600k_mbf.onnx");
-                    OrtSession.SessionOptions o2 = new OrtSession.SessionOptions();
-                    o2.setIntraOpNumThreads(2);
-                    arcSession = aiEnv.createSession(ab, o2);
-                    log("FACE: ArcFace dimuat (" + ab.length + " byte)");
-                }
+                BaseOptions poseOpts = BaseOptions.builder()
+                        .setModelAssetPath("models/pose_landmarker_lite.task").build();
+                poseLandmarker = PoseLandmarker.createFromOptions(getApplicationContext(),
+                        PoseLandmarker.PoseLandmarkerOptions.builder()
+                                .setBaseOptions(poseOpts)
+                                .setRunningMode(RunningMode.IMAGE)
+                                .setNumPoses(3)
+                                .setMinPoseDetectionConfidence(0.35f)
+                                .build());
+                BaseOptions faceOpts = BaseOptions.builder()
+                        .setModelAssetPath("models/face_landmarker.task").build();
+                faceLandmarker = FaceLandmarker.createFromOptions(getApplicationContext(),
+                        FaceLandmarker.FaceLandmarkerOptions.builder()
+                                .setBaseOptions(faceOpts)
+                                .setRunningMode(RunningMode.IMAGE)
+                                .setNumFaces(4)
+                                .build());
+                BaseOptions embOpts = BaseOptions.builder()
+                        .setModelAssetPath("models/sface_embedder.tflite").build();
+                imageEmbedder = ImageEmbedder.createFromOptions(getApplicationContext(),
+                        ImageEmbedder.ImageEmbedderOptions.builder()
+                                .setBaseOptions(embOpts)
+                                .setRunningMode(RunningMode.IMAGE)
+                                .setL2Normalize(true)
+                                .setQuantize(false)
+                                .build());
+                log("MP: PoseLandmarker + FaceLandmarker + SFace embedder dimuat");
+                return true;
             } catch (Throwable th) {
                 faceFailed = true;
-                log("FACE: gagal memuat model wajah (" + th + ")");
+                log("MP: gagal memuat model MediaPipe (" + th + ")");
+                return false;
             }
-            return faceDetSession;
         }
     }
 
-    private float[] outputFloats(OrtSession.Result result, int idx) throws Exception {
+        private float[] outputFloats(OrtSession.Result result, int idx) throws Exception {
         OnnxTensor t = (OnnxTensor) result.get(idx);
         java.nio.FloatBuffer fb = t.getFloatBuffer();
         float[] arr = new float[fb.remaining()];
@@ -1556,97 +1582,60 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
 
     private ArrayList<FaceDet> detectFaces(Bitmap bmp) {
         ArrayList<FaceDet> out = new ArrayList<FaceDet>();
-        if (ensureFaceSessions() == null || faceFailed) return out;
+        if (!ensureMediaPipe()) return out;
         try {
-            final int S = 640;
-            int bw = bmp.getWidth(), bh = bmp.getHeight();
-            float scale = (float) S / Math.max(bw, bh);
-            int nw = Math.max(1, Math.round(bw * scale));
-            int nh = Math.max(1, Math.round(bh * scale));
-            float scaleX = nw / (float) bw, scaleY = nh / (float) bh;
-            Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
-            Bitmap canvas = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888);
-            canvas.eraseColor(0xFF000000);
-            new Canvas(canvas).drawBitmap(scaled, 0, 0, null);
-            if (scaled != bmp) scaled.recycle();
-            int[] px = new int[S * S];
-            canvas.getPixels(px, 0, S, 0, 0, S, S);
-            canvas.recycle();
-            float[] data = new float[S * S * 3];
-            for (int i = 0; i < px.length; i++) {
-                int p = px[i];
-                data[i] = (((p >> 16) & 0xFF) - 127.5f) / 128f;
-                data[S * S + i] = (((p >> 8) & 0xFF) - 127.5f) / 128f;
-                data[2 * S * S + i] = ((p & 0xFF) - 127.5f) / 128f;
+            MPImage image = new BitmapImageBuilder(bmp).build();
+            FaceLandmarkerResult res;
+            synchronized (faceLandmarker) {
+                res = faceLandmarker.detect(image);
             }
-            OnnxTensor input = OnnxTensor.createTensor(aiEnv,
-                    java.nio.FloatBuffer.wrap(data), new long[]{1, 3, S, S});
-            OrtSession.Result result = null;
-            try {
-                String inName = faceDetSession.getInputInfo().keySet().iterator().next();
-                synchronized (faceDetSession) {
-                    result = faceDetSession.run(Collections.singletonMap(inName, input));
+            if (res == null) return out;
+            for (java.util.List<NormalizedLandmark> lm : res.faceLandmarks()) {
+                if (lm.size() < 292) continue;
+                FaceDet f = new FaceDet();
+                float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+                for (NormalizedLandmark p : lm) {
+                    if (p.x() < minX) minX = p.x();
+                    if (p.x() > maxX) maxX = p.x();
+                    if (p.y() < minY) minY = p.y();
+                    if (p.y() > maxY) maxY = p.y();
                 }
-                if (result.size() < 9) {
-                    log("FACE: SCRFD outputs=" + result.size() + " (harap 9)");
-                    return out;
+                float w = maxX - minX, h = maxY - minY;
+                if (w < 0.03f || h < 0.03f) continue;
+                f.x1 = clamp01(minX - w * 0.04f);
+                f.y1 = clamp01(minY - h * 0.04f);
+                f.x2 = clamp01(maxX + w * 0.04f);
+                f.y2 = clamp01(maxY + h * 0.04f);
+                // Skor proxy dari ukuran wajah (FaceLandmarker tidak
+                // mengeluarkan skor deteksi per wajah).
+                f.score = clamp01(w / 0.20f);
+                // 5 titik untuk alignment SFace: iris (bila ada) / mata,
+                // hidung (1), sudut mulut (61, 291) — mata & mulut
+                // diurutkan kiri->kanan sesuai template.
+                int eyeA = lm.size() >= 474 ? 468 : 33;
+                int eyeB = lm.size() >= 474 ? 473 : 263;
+                NormalizedLandmark e0 = lm.get(eyeA), e1 = lm.get(eyeB);
+                if (e0.x() > e1.x()) { NormalizedLandmark t = e0; e0 = e1; e1 = t; }
+                NormalizedLandmark nose = lm.get(1);
+                NormalizedLandmark m0 = lm.get(61), m1 = lm.get(291);
+                if (m0.x() > m1.x()) { NormalizedLandmark t = m0; m0 = m1; m1 = t; }
+                NormalizedLandmark[] pts = {e0, e1, nose, m0, m1};
+                for (int k = 0; k < 5; k++) {
+                    f.kps[k * 2] = pts[k].x();
+                    f.kps[k * 2 + 1] = pts[k].y();
                 }
-                int[] strides = {8, 16, 32};
-                ArrayList<FaceDet> cand = new ArrayList<FaceDet>();
-                for (int si = 0; si < 3; si++) {
-                    int stride = strides[si];
-                    int cells = (S / stride) * (S / stride);
-                    int anchors = cells * 2;
-                    float[] scores = outputFloats(result, si);
-                    float[] bboxP = outputFloats(result, si + 3);
-                    float[] kpsP = outputFloats(result, si + 6);
-                    if (scores.length < anchors || bboxP.length < anchors * 4 || kpsP.length < anchors * 10) {
-                        log("FACE: bentuk output SCRFD tak sesuai stride=" + stride
-                                + " scores=" + scores.length + " bbox=" + bboxP.length + " kps=" + kpsP.length);
-                        return out;
-                    }
-                    int gw = S / stride;
-                    for (int a = 0; a < anchors; a++) {
-                        float sc = scores[a];
-                        if (sc < 0.45f) continue;
-                        int cell = a / 2;
-                        float pxC = (cell % gw) * stride;
-                        float pyC = (cell / gw) * stride;
-                        FaceDet f = new FaceDet();
-                        f.x1 = (pxC - bboxP[a * 4] * stride) / scaleX / bw;
-                        f.y1 = (pyC - bboxP[a * 4 + 1] * stride) / scaleY / bh;
-                        f.x2 = (pxC + bboxP[a * 4 + 2] * stride) / scaleX / bw;
-                        f.y2 = (pyC + bboxP[a * 4 + 3] * stride) / scaleY / bh;
-                        for (int k = 0; k < 5; k++) {
-                            f.kps[k * 2] = (pxC + kpsP[a * 10 + k * 2] * stride) / scaleX / bw;
-                            f.kps[k * 2 + 1] = (pyC + kpsP[a * 10 + k * 2 + 1] * stride) / scaleY / bh;
-                        }
-                        f.score = sc;
-                        if (f.x2 - f.x1 < 0.02f || f.y2 - f.y1 < 0.02f) continue;
-                        cand.add(f);
-                    }
-                }
-                cand.sort((x, y) -> Float.compare(y.score, x.score));
-                for (FaceDet f : cand) {
-                    boolean dup = false;
-                    float[] fb = new float[]{f.x1, f.y1, f.x2, f.y2, f.score};
-                    for (FaceDet k : out) {
-                        if (boxIou(fb, new float[]{k.x1, k.y1, k.x2, k.y2, k.score}) > 0.4f) { dup = true; break; }
-                    }
-                    if (!dup) out.add(f);
-                    if (out.size() >= 6) break;
-                }
-            } finally {
-                if (result != null) result.close();
-                input.close();
+                out.add(f);
             }
+            out.sort((a, b) -> Float.compare(
+                    (b.x2 - b.x1) * (b.y2 - b.y1), (a.x2 - a.x1) * (a.y2 - a.y1)));
+            if (out.size() > 6) out = new ArrayList<FaceDet>(out.subList(0, 6));
         } catch (Throwable th) {
             log("FACE detect error: " + th);
         }
         return out;
     }
 
-    // Transformasi similarity src(5 landmark piksel) -> template ArcFace 112.
+        // Transformasi similarity src(5 landmark piksel) -> template ArcFace 112.
     private static float[] similarityToArcFace(float[][] src) {
         float[][] ref = {
             {38.2946f, 51.6963f}, {73.5318f, 51.5014f}, {56.0252f, 71.7366f},
@@ -1671,12 +1660,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     }
 
     private float[] faceEmbedding(Bitmap bmp, FaceDet f) {
-        if (arcSession == null || faceFailed) return null;
+        if (!ensureMediaPipe() || imageEmbedder == null) return null;
         try {
             int bw = bmp.getWidth(), bh = bmp.getHeight();
             float[][] lm = new float[5][2];
             for (int k = 0; k < 5; k++) { lm[k][0] = f.kps[k * 2] * bw; lm[k][1] = f.kps[k * 2 + 1] * bh; }
-            float[] mv = similarityToArcFace(lm);
+            float[] mv = similarityToArcFace(lm); // template SFace = template ArcFace (sama)
             if (mv == null) return null;
             Bitmap aligned = Bitmap.createBitmap(112, 112, Bitmap.Config.ARGB_8888);
             aligned.eraseColor(0xFF000000);
@@ -1686,46 +1675,31 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             cv.setMatrix(m);
             Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
             cv.drawBitmap(bmp, 0, 0, paint);
-            int[] px = new int[112 * 112];
-            aligned.getPixels(px, 0, 112, 0, 0, 112, 112);
+            MPImage img = new BitmapImageBuilder(aligned).build();
+            ImageEmbedderResult res;
+            synchronized (imageEmbedder) {
+                res = imageEmbedder.embed(img);
+            }
             aligned.recycle();
-            float[] data = new float[112 * 112 * 3];
-            for (int i = 0; i < px.length; i++) {
-                int p = px[i];
-                data[i] = (((p >> 16) & 0xFF) - 127.5f) / 127.5f;
-                data[112 * 112 + i] = (((p >> 8) & 0xFF) - 127.5f) / 127.5f;
-                data[2 * 112 * 112 + i] = ((p & 0xFF) - 127.5f) / 127.5f;
+            if (res == null || res.embeddingResult().embeddings().isEmpty()) return null;
+            float[] emb = res.embeddingResult().embeddings().get(0).floatEmbedding();
+            if (emb == null || emb.length != 128) {
+                log("MP: embedding SFace len=" + (emb == null ? -1 : emb.length) + " (harap 128)");
+                return null;
             }
-            OnnxTensor input = OnnxTensor.createTensor(aiEnv,
-                    java.nio.FloatBuffer.wrap(data), new long[]{1, 3, 112, 112});
-            OrtSession.Result result = null;
-            try {
-                String inName = arcSession.getInputInfo().keySet().iterator().next();
-                synchronized (arcSession) {
-                    result = arcSession.run(Collections.singletonMap(inName, input));
-                }
-                float[] emb = outputFloats(result, 0);
-                if (emb.length != 512) {
-                    log("FACE: embedding ArcFace len=" + emb.length + " (harap 512)");
-                    return null;
-                }
-                float norm = 0;
-                for (float v : emb) norm += v * v;
-                norm = (float) Math.sqrt(norm);
-                if (norm < 1e-6f) return null;
-                for (int i = 0; i < emb.length; i++) emb[i] /= norm;
-                return emb;
-            } finally {
-                if (result != null) result.close();
-                input.close();
-            }
+            float norm = 0;
+            for (float v : emb) norm += v * v;
+            norm = (float) Math.sqrt(norm);
+            if (norm < 1e-6f) return null;
+            for (int i = 0; i < emb.length; i++) emb[i] /= norm;
+            return emb;
         } catch (Throwable th) {
             log("FACE embedding error: " + th);
             return null;
         }
     }
 
-    private static float cosineSim(float[] a, float[] b) {
+        private static float cosineSim(float[] a, float[] b) {
         int n = Math.min(a.length, b.length);
         float dot = 0, na = 0, nb = 0;
         for (int i = 0; i < n; i++) { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i]; }
@@ -1753,24 +1727,24 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 }
             }
         }
-        prefs.edit().putString("child_embs", sb.toString()).apply();
+        prefs.edit().putString("child_embs_mp", sb.toString()).apply();
     }
 
     private void loadChildGallery() {
         synchronized (childGallery) { childGallery.clear(); }
         if (prefs == null) return;
-        String s = prefs.getString("child_embs", "");
+        String s = prefs.getString("child_embs_mp", "");
         if (s == null || s.length() == 0) return;
         try {
             for (String part : s.split(";")) {
                 String[] tok = part.split(",");
-                if (tok.length != 512) continue;
-                float[] e = new float[512];
+                if (tok.length != 128) continue;
+                float[] e = new float[128];
                 float norm = 0;
-                for (int i = 0; i < 512; i++) { e[i] = Float.parseFloat(tok[i]); norm += e[i] * e[i]; }
+                for (int i = 0; i < 128; i++) { e[i] = Float.parseFloat(tok[i]); norm += e[i] * e[i]; }
                 norm = (float) Math.sqrt(norm);
                 if (norm < 1e-6f) continue;
-                for (int i = 0; i < 512; i++) e[i] /= norm;
+                for (int i = 0; i < 128; i++) e[i] /= norm;
                 synchronized (childGallery) { childGallery.add(e); }
             }
             synchronized (childGallery) {
@@ -1828,7 +1802,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             FaceDet best = null;
             float bestBoxH = Float.MAX_VALUE;
             for (FaceDet f : faces) {
-                if (f.emb == null || f.score < 0.55f) continue;
+                if (f.emb == null || (f.x2 - f.x1) < 0.06f) continue;
                 float fcx0 = (f.x1 + f.x2) / 2f, fcy0 = (f.y1 + f.y2) / 2f;
                 for (int i = 0; i < persons.size(); i++) {
                     float[] b = persons.get(i);
@@ -1842,7 +1816,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (best == null) {
                 float bestArea = 0;
                 for (FaceDet f : faces) {
-                    if (f.emb == null || f.score < 0.55f) continue;
+                    if (f.emb == null || (f.x2 - f.x1) < 0.06f) continue;
                     float area = (f.x2 - f.x1) * (f.y2 - f.y1);
                     if (area > bestArea) { bestArea = area; best = f; }
                 }
@@ -2167,108 +2141,58 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
 
     private ArrayList<float[]> runPersonModel(Bitmap bmp) {
         ArrayList<float[]> out = new ArrayList<float[]>();
-        OrtSession session = ensureSession();
-        if (session == null) return out;
+        if (!ensureMediaPipe()) return out;
         try {
-            final int S = aiInputSize;
-            int bw = bmp.getWidth(), bh = bmp.getHeight();
-            float scale = (float) S / Math.max(bw, bh);
-            int nw = Math.max(1, Math.round(bw * scale));
-            int nh = Math.max(1, Math.round(bh * scale));
-            int padX = (S - nw) / 2, padY = (S - nh) / 2;
-            Bitmap scaled = Bitmap.createScaledBitmap(bmp, nw, nh, true);
-            Bitmap canvas = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888);
-            canvas.eraseColor(0xFF727272); // pad abu 114 seperti training
-            Canvas cv = new Canvas(canvas);
-            cv.drawBitmap(scaled, padX, padY, null);
-            if (scaled != bmp) scaled.recycle();
-            int[] px = new int[S * S];
-            canvas.getPixels(px, 0, S, 0, 0, S, S);
-            canvas.recycle();
-            float[] data = new float[S * S * 3];
-            // Planar NCHW RGB/255.
-            for (int i = 0; i < px.length; i++) {
-                int p = px[i];
-                data[i] = ((p >> 16) & 0xFF) / 255f;
-                data[S * S + i] = ((p >> 8) & 0xFF) / 255f;
-                data[2 * S * S + i] = (p & 0xFF) / 255f;
+            long t0 = System.currentTimeMillis();
+            MPImage image = new BitmapImageBuilder(bmp).build();
+            PoseLandmarkerResult res;
+            synchronized (poseLandmarker) {
+                res = poseLandmarker.detect(image);
             }
-            OnnxTensor input = OnnxTensor.createTensor(aiEnv,
-                    java.nio.FloatBuffer.wrap(data), new long[]{1, 3, S, S});
-            OrtSession.Result result = null;
-            try {
-                String inName = session.getInputInfo().keySet().iterator().next();
-                long inferT0 = System.currentTimeMillis();
-                synchronized (session) {
-                    result = session.run(Collections.singletonMap(inName, input));
-                }
-                long inferMs = System.currentTimeMillis() - inferT0;
-                // Output pertama: [1, C, N]. Model 1 kelas: C=5.
-                OnnxTensor ot = (OnnxTensor) result.get(0);
-                java.nio.FloatBuffer fb = ot.getFloatBuffer();
-                float[] o = new float[fb.remaining()];
-                fb.get(o);
-                int channels = 5;
-                if (o.length % 5 != 0 && o.length % 84 == 0) channels = 84;
-                int nAnch = o.length / channels;
-                ArrayList<float[]> cand = new ArrayList<float[]>();
-                ArrayList<Float> topScores = new ArrayList<Float>();
-                for (int i = 0; i < nAnch; i++) {
-                    float sc = channels == 5 ? o[4 * nAnch + i] : o[4 * nAnch + i];
-                    if (sc < 0.20f) continue;
-                    topScores.add(sc);
-                    float cx = o[i], cy = o[nAnch + i];
-                    float w = o[2 * nAnch + i], h = o[3 * nAnch + i];
-                    float x1 = ((cx - w / 2f) - padX) / nw;
-                    float y1 = ((cy - h / 2f) - padY) / nh;
-                    float x2 = ((cx + w / 2f) - padX) / nw;
-                    float y2 = ((cy + h / 2f) - padY) / nh;
-                    if (x2 - x1 < 0.02f || y2 - y1 < 0.03f) continue;
-                    cand.add(new float[]{sc, 0, x1, y1, x2, y2});
-                }
-                topScores.sort((a, b) -> Float.compare(b, a));
-                StringBuilder allDet = new StringBuilder();
-                for (int i = 0; i < Math.min(8, topScores.size()); i++) {
-                    if (i > 0) allDet.append(' ');
-                    allDet.append("0:").append(String.format("%.2f", topScores.get(i)));
-                }
-                lastDetections = allDet.toString();
-                long nowInf = System.currentTimeMillis();
-                if (nowInf - lastInferLogMs > 5000) {
-                    lastInferLogMs = nowInf;
-                    log("AI infer=" + inferMs + "ms dets=" + cand.size());
-                }
-                cand.sort((a, b) -> Float.compare(b[0], a[0]));
-                ArrayList<float[]> kept = new ArrayList<float[]>();
-                for (float[] cd : cand) {
-                    boolean overlap = false;
-                    for (float[] k : kept) {
-                        if (iou(cd, k) > 0.45f) { overlap = true; break; }
+            long inferMs = System.currentTimeMillis() - t0;
+            if (res != null) {
+                for (java.util.List<NormalizedLandmark> lm : res.landmarks()) {
+                    float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+                    float visSum = 0;
+                    int cnt = 0;
+                    for (NormalizedLandmark p : lm) {
+                        float vis = p.visibility().isPresent() ? p.visibility().get() : 1f;
+                        if (vis < 0.3f) continue;
+                        if (p.x() < minX) minX = p.x();
+                        if (p.x() > maxX) maxX = p.x();
+                        if (p.y() < minY) minY = p.y();
+                        if (p.y() > maxY) maxY = p.y();
+                        visSum += vis;
+                        cnt++;
                     }
-                    if (!overlap) kept.add(cd);
-                }
-                for (float[] cd : kept) {
-                    float x1 = clamp01(cd[2]), y1 = clamp01(cd[3]);
-                    float x2 = clamp01(cd[4]), y2 = clamp01(cd[5]);
-                    if (x2 - x1 < 0.02f || y2 - y1 < 0.03f) continue;
+                    if (cnt < 8) continue;
+                    float w = maxX - minX, h = maxY - minY;
+                    if (w < 0.02f || h < 0.05f) continue;
+                    float x1 = clamp01(minX - w * 0.10f), y1 = clamp01(minY - h * 0.06f);
+                    float x2 = clamp01(maxX + w * 0.10f), y2 = clamp01(maxY + h * 0.06f);
+                    if (x2 - x1 < 0.02f || y2 - y1 < 0.05f) continue;
                     float cx = (x1 + x2) / 2f, cy = (y1 + y2) / 2f;
                     if (!insideZone(cx, cy)) continue;
-                    out.add(new float[]{x1, y1, x2, y2, cd[0]});
+                    float score = clamp01(visSum / cnt);
+                    out.add(new float[]{x1, y1, x2, y2, score});
                 }
-            } finally {
-                if (result != null) result.close();
-                input.close();
             }
-            if (surfaceView instanceof AiOverlayView) {
-                ((AiOverlayView) surfaceView).tvBoxes = new float[0][];
+            lastDetections = "pose:" + out.size();
+            long nowInf = System.currentTimeMillis();
+            if (nowInf - lastInferLogMs > 5000) {
+                lastInferLogMs = nowInf;
+                log("AI infer=" + inferMs + "ms dets=" + out.size() + " (MediaPipe pose)");
             }
         } catch (Throwable th) {
-            log("AI person model error: " + th);
+            log("AI pose model error: " + th);
+        }
+        if (surfaceView instanceof AiOverlayView) {
+            ((AiOverlayView) surfaceView).tvBoxes = new float[0][];
         }
         return out;
     }
 
-    private float[] tensorFloats(OrtSession.Result result, String name) throws Exception {
+        private float[] tensorFloats(OrtSession.Result result, String name) throws Exception {
         OnnxTensor t = (OnnxTensor) result.get(name).get();
         java.nio.FloatBuffer fb = t.getFloatBuffer();
         float[] arr = new float[fb.remaining()];
