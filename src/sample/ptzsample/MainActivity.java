@@ -58,9 +58,6 @@ import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import ai.onnxruntime.OnnxTensor;
-import ai.onnxruntime.OrtEnvironment;
-import ai.onnxruntime.OrtSession;
 
 import com.google.mediapipe.framework.image.BitmapImageBuilder;
 import com.google.mediapipe.framework.image.MPImage;
@@ -165,12 +162,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private long lastPtzStartMs = 0;
     private long lastPtzEndMs = 0;
     private final ExecutorService aiExec = Executors.newSingleThreadExecutor();
-    private volatile OrtSession aiSession = null;
-    private volatile OrtEnvironment aiEnv = null;
-    private volatile boolean aiFailed = false;
-    private volatile int aiInputSize = 640;
-    private volatile String lastDetections = "";
-    private volatile int aiOutProto = -1, aiOutBox = -1, aiOutCls = -1, aiOutCoeff = -1;
+    private volatile String lastDetections = "MediaPipe";
     private volatile float[] lastMotionBox = null;
     private volatile long lastMotionMs = 0;
     private long lastBoxLogMs = 0;
@@ -1415,39 +1407,6 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
     };
 
-    private OrtSession ensureSession() {
-        if (aiSession != null || aiFailed) return aiSession;
-        synchronized (this) {
-            if (aiSession != null || aiFailed) return aiSession;
-            try {
-                InputStream in = getAssets().open("models/yolo11_bayi.onnx");
-                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-                byte[] buf = new byte[65536];
-                int n;
-                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-                in.close();
-                byte[] bytes = bos.toByteArray();
-                aiEnv = OrtEnvironment.getEnvironment();
-                OrtSession.SessionOptions opts = new OrtSession.SessionOptions();
-                opts.setIntraOpNumThreads(4);
-                aiSession = aiEnv.createSession(bytes, opts);
-                try {
-                    ai.onnxruntime.NodeInfo info = aiSession.getInputInfo().values().iterator().next();
-                    long[] shape = ((ai.onnxruntime.TensorInfo) info.getInfo()).getShape();
-                    // NCHW: tinggi ada di indeks 2 (indeks 1 adalah channel=3)
-                    if (shape.length == 4 && shape[2] > 0) aiInputSize = (int) shape[2];
-                    else if (shape.length > 1 && shape[1] > 0) aiInputSize = (int) shape[1];
-                } catch (Throwable ignored) {
-                }
-                log("AI: model YOLO11-bayi dimuat (" + bytes.length + " byte) input=" + aiInputSize);
-            } catch (Throwable th) {
-                aiFailed = true;
-                log("AI: gagal memuat model (" + th + ")");
-            }
-            return aiSession;
-        }
-    }
-
     // Dipanggil dari thread background untuk setiap frame snapshot AI.
     private void processAiFrame(String path) {
         Bitmap bmp = null;
@@ -1494,7 +1453,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (aiTestNext) {
                 aiTestNext = false;
                 AiOverlayView ov = surfaceView instanceof AiOverlayView ? (AiOverlayView) surfaceView : null;
-                log("AI TEST: model=" + (aiFailed ? "GAGAL" : aiSession != null ? "OK" : "-")
+                log("AI TEST: model=" + (faceFailed ? "GAGAL" : poseLandmarker != null ? "OK" : "-")
                         + " orang=" + (ov != null ? ov.personBoxes.length : -1)
                         + " tv=" + (ov != null ? ov.tvBoxes.length : -1)
                         + " gerak=" + (ov != null ? ov.motionBoxes.length : -1)
@@ -1570,14 +1529,6 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 return false;
             }
         }
-    }
-
-        private float[] outputFloats(OrtSession.Result result, int idx) throws Exception {
-        OnnxTensor t = (OnnxTensor) result.get(idx);
-        java.nio.FloatBuffer fb = t.getFloatBuffer();
-        float[] arr = new float[fb.remaining()];
-        fb.get(arr);
-        return arr;
     }
 
     private ArrayList<FaceDet> detectFaces(Bitmap bmp) {
@@ -2190,22 +2141,6 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             ((AiOverlayView) surfaceView).tvBoxes = new float[0][];
         }
         return out;
-    }
-
-        private float[] tensorFloats(OrtSession.Result result, String name) throws Exception {
-        OnnxTensor t = (OnnxTensor) result.get(name).get();
-        java.nio.FloatBuffer fb = t.getFloatBuffer();
-        float[] arr = new float[fb.remaining()];
-        fb.get(arr);
-        return arr;
-    }
-
-    private byte[] tensorBytes(OrtSession.Result result, String name) throws Exception {
-        OnnxTensor t = (OnnxTensor) result.get(name).get();
-        java.nio.ByteBuffer bb = t.getByteBuffer();
-        byte[] arr = new byte[bb.remaining()];
-        bb.get(arr);
-        return arr;
     }
 
     private float[] smallGray(Bitmap bmp) {
