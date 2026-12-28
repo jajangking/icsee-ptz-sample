@@ -518,3 +518,16 @@ per-koordinat 0.004 di update tracker. Log BOX sesudahnya
 konstan saat subjek diam; skeleton mengikuti deteksi mentah
 per snapshot (~2 fps) sehingga titiknya masih bisa lompat
 antar-frame saat bergerak cepat.
+
+**Drift saat diam (lanjutan):** keluhan "diam pun box ngedrif
+beberapa cm lalu balik" dilacak ke estimasi geser kamera SAD:
+deadband lama 4 grid (≈0.025 frame) terlalu longgar sehingga
+SAD mengunci gerakan subjek saat kamera diam, lalu warp track
++ kompensasi overlay menggeser box dan snapshot berikutnya
+menariknya balik. Fix: `estimateGlobalShift` kini mengembalikan
+error SAD shift-nol sebagai acuan; shift hanya diterima bila
+membaik ≥15% (kamera benar berpindah) — terverifikasi: `camVel`
+0,000 saat diam, tetap terdeteksi saat pan manual. Sekaligus
+predict-step alpha-beta di tracker (box diprediksi pakai
+kecepatan sebelum EMA, menghilangkan lag permanen saat orang
+bergerak) dan clamp warp camShift ±0.06/snapshot.

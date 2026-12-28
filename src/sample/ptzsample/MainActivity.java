@@ -1147,6 +1147,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                         (System.currentTimeMillis() - boxGrabMs) / 1000f));
                 sx = Math.max(-0.25f, Math.min(0.25f, camVelX * age * 0.7f));
                 sy = Math.max(-0.25f, Math.min(0.25f, camVelY * age * 0.7f));
+                if (Math.abs(sx) < 0.003f) sx = 0f;
+                if (Math.abs(sy) < 0.003f) sy = 0f;
             }
             float[][] pB = shifted(personBoxes, sx, sy, ageBox);
             float[][] tB = shifted(tvBoxes, sx, sy, ageBox);
@@ -2059,9 +2061,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // 4) output didedupe berdasarkan IoU (anti kotak ganda).
     private ArrayList<float[]> smoothPersons(ArrayList<float[]> dets, float[] camShift) {
         long now = curGrabMs;
+        // Clamp warp camShift per snapshot: estimasi SAD bisa salah kunci
+        // ke gerakan subjek (bukan kamera) dan tanpa clamp geserannya
+        // menumpuk menggeser semua track (drift). Pan nyata yg lebih
+        // besar tetap tertangani asosiasi deteksi (gate 0.25) + EMA.
+        float warpX = Math.max(-0.06f, Math.min(0.06f, camShift[0]));
+        float warpY = Math.max(-0.06f, Math.min(0.06f, camShift[1]));
         for (StableTrack tr : stableTracks) {
-            tr.box[0] += camShift[0]; tr.box[2] += camShift[0];
-            tr.box[1] += camShift[1]; tr.box[3] += camShift[1];
+            tr.box[0] += warpX; tr.box[2] += warpX;
+            tr.box[1] += warpY; tr.box[3] += warpY;
         }
         boolean[] used = new boolean[dets.size()];
         matchTracks(dets, used, true, now);
@@ -2194,7 +2202,17 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             float alpha = highStage ? (spd < 0.08f ? 0.35f : 0.55f)
                                     : (spd < 0.08f ? 0.25f : 0.40f);
             float ncx = (d[0] + d[2]) / 2f, ncy = (d[1] + d[3]) / 2f;
-            float cdist = (float) Math.hypot(ncx - prevCx, ncy - prevCy);
+            // Predict-step alpha-beta: majukan box pakai kecepatan track
+            // SEBELUM EMA. Tanpa ini EMA murni selalu tertinggal di
+            // belakang deteksi saat orang bergerak (drift/lag permanen,
+            // diperparah interval snapshot ~0.5-0.9 dtk). Kecepatan
+            // di-update di bawah dari inovasi terhadap prediksi ini
+            // (formula lama 0.6/0.4 terhadap prevCx sudah setara).
+            float predCx = prevCx + tr.velX * dt;
+            float predCy = prevCy + tr.velY * dt;
+            tr.box[0] += tr.velX * dt; tr.box[2] += tr.velX * dt;
+            tr.box[1] += tr.velY * dt; tr.box[3] += tr.velY * dt;
+            float cdist = (float) Math.hypot(ncx - predCx, ncy - predCy);
             if (cdist >= 0.005f) {
                 // Deadband per-koordinat: jitter sub-piksel/ekstensi lengan
                 // tidak menggerakkan tepi kotak (sumber geter saat diam).
@@ -2435,6 +2453,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private float[] estimateGlobalShift(float[] prev, float[] cur) {
         final int MW = 160, MH = 90, R = 20, STEP = 2;
         float bestErr = Float.MAX_VALUE;
+        float err0 = Float.MAX_VALUE; // error SAD pada shift (0,0) = acuan "kamera diam"
         int bestDx = 0, bestDy = 0;
         for (int dy = -R; dy <= R; dy += STEP) {
             for (int dx = -R; dx <= R; dx += STEP) {
@@ -2452,11 +2471,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 }
                 if (cnt > 0) {
                     float mean = sum / cnt;
+                    if (dx == 0 && dy == 0) err0 = mean;
                     if (mean < bestErr) { bestErr = mean; bestDx = dx; bestDy = dy; }
                 }
             }
         }
-        return new float[]{bestDx, bestDy};
+        return new float[]{bestDx, bestDy, bestErr, err0};
     }
 
     // Perbarui kecepatan semu kamera (EMA) dari geseran antar-snapshot.
@@ -2468,8 +2488,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         if (prevShiftGray != null && curGrabMs > prevShiftGrabMs) {
             float[] sh = estimateGlobalShift(prevShiftGray, gray);
             float dt = (curGrabMs - prevShiftGrabMs) / 1000f;
-            if (Math.abs(sh[0]) <= 4 && Math.abs(sh[1]) <= 4) {
-                // Deadband: geseran <=2 langkah grid = noise pengukuran.
+            // Shift hanya diterima bila kamera BENAR berpindah: geseran
+            // melewati deadband DAN error SAD terbaik membaik >=15%
+            // terhadap shift-nol. Tanpa gerbang kedua, SAD mengunci
+            // gerakan subjek saat kamera diam -> box ikut bergeser
+            // beberapa cm lalu balik (drift geter teramati user).
+            boolean trulyMoved = !(Math.abs(sh[0]) <= 6 && Math.abs(sh[1]) <= 6)
+                    && sh.length >= 4 && sh[3] > 0 && sh[2] < 0.85f * sh[3];
+            if (!trulyMoved) {
+                // Deadband: geseran kecil / tak meyakinkan = noise pengukuran.
                 camVelX *= 0.7f;
                 camVelY *= 0.7f;
             } else if (dt > 0.05f && dt < 3f) {
