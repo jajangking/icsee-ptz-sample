@@ -420,3 +420,54 @@ refleksi field `GLSurfaceView20` dan `glReadPixels`:
   (7.9.5 hanya 7 DEX; `classes9` dengan celah `classes8` membuat
   `ClassNotFoundException` untuk `sample.ptzsample.App`), compile
   `--release 17`, asset `banner_res` ikut dibundel.
+
+## 15. Bug `-11302` live mati — token device lokal basi (28 Des 2026)
+
+**Gejala:** live tidak terbuka sama sekali. Log SDK:
+`what=5501 arg1=-11302` dengan payload
+`{"play_type":"real play","preview_mode":"RPS","process":"login"}`,
+watchdog me-restart play tiap 12 detik selamanya. Frame terakhir
+berhenti permanen (file `ai_tmp.jpg` basi berjam-jam).
+
+**Arti kode:** menurut tabel error JFTech/FunSDK, `-11302` =
+`H264_DVR_LOGIN_USER_NOEXIST` (“user tidak ada”) pada **login
+level-device**, bukan error jaringan. Di dalam
+`MediaRealPlayEx`, SDK login ke kamera memakai kredensial device
+(end user + enc token) yang di-cache lokal, bukan password akun XM.
+
+**Peta alur token sample (bahasa bug):**
+
+```
+Akun XM   : SysGetCurLoginParams() -> SharedPreferences "sample_login"
+            (accessToken+refreshToken) -> auto-login SysGetDevList  [sehat]
+Device    : USER_PWD_DB (attr 10) = files/CSee/.ConfigPath/password.txt
+            + <ext>/CSee/CSFile.db (SysInitLocal)  -> cache enc-token device
+Play      : SysGetDevEncToken(ret=0) -> MediaRealPlayEx
+            -> login device internal -> 5501 arg1=-11302  [GAGAL di sini]
+```
+
+**Root cause terverifikasi:** cache token device lokal sample basi
+kemungkinan setelah kredensial/sesi device berubah (app asli login/
+play berkepanjangan, kamera reboot) dan sample berulang kali
+di-`force-stop` di tengah sesi. Login cloud tetap `BERHASIL`,
+`SysGetDevEncToken` tetap `ret=0`, tetapi login device di RPS
+menjawab user-tidak-ada selamanya — dan watchdog memperparah dengan
+mengulang play tiap 12 detik. Terbukti bukan regresi commit:
+build lama `8849175` pun gagal identik; app asli sehat karena
+punya DB lokal sendiri; `pm clear sample.ptzsample` + login manual
+langsung menyembuhkan.
+
+**Fix (branch `mediapipe-full`, `recoverStaleDeviceToken`):**
+
+1. Deteksi `what=5501 && arg1==-11302` di `OnFunSDKResult`.
+2. Stop watchdog/play (tidak hammering RPS), `SysLogout`.
+3. Hapus `password.txt` (USER_PWD_DB) + `CSFile.db` (+wal/shm/journal).
+   Token akun di SharedPreferences **dipertahankan**.
+4. `tryAutoLogin()` ulang (`SysInitLocal` + `SysGetDevList`) agar
+   `SysGetDevEncToken` mengambil token segar; sukses login → resume
+   play otomatis. Tanpa token tersimpan → instruksi login manual.
+5. Throttle 1x/2 menit; kegagalan saat cooldown hanya menghentikan
+   loop play.
+
+**Recovery manual bila tombol perlu:** `adb shell pm clear
+sample.ptzsample`, buka app, login manual, Play Live.

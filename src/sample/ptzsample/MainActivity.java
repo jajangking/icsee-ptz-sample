@@ -260,6 +260,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private long lastTickMs = 0;
     private long lastPulseEndMs = 0;
     private boolean playRequested = false;
+    // Recovery bug -11302 (token device lokal basi, lihat docs §BUG-11302):
+    private boolean recovery11302InProgress = false;
+    private boolean pendingResumePlay = false;
+    private long lastRecovery11302Ms = 0;
     private boolean recording = false;
     private boolean devListRequested = false;
     private String lastUserEnc = null;
@@ -2805,6 +2809,12 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 + " pDataLen=" + (mc != null && mc.pData != null ? mc.pData.length : -1)
                 + " pDataStr=[ " + pStr + " ]");
 
+        if (message.what == 5501 && message.arg1 == -11302) {
+            // -11302 = LOGIN_USER_NOEXIST level-device (token lokal basi).
+            // Jangan biarkan watchdog mengulang play tiap 12 dtk.
+            recoverStaleDeviceToken();
+            return 0;
+        }
         if (message.what == 5507) {
             // MediaSnapImage selesai: mc.str = path jpg. File ai_tmp.jpg
             // diserahkan ke pipeline deteksi AI di HP; selain itu hanya
@@ -2829,6 +2839,10 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     devListRequested = true;
                     int r = FunSDK.SysGetCurrentUserDevList(hUser, 0);
                     log("SysGetCurrentUserDevList ret=" + r + " (hasil async msg 5093)");
+                }
+                if (pendingResumePlay) {
+                    pendingResumePlay = false;
+                    mainHandler.post(() -> doPlay());
                 }
             } else {
                 log("LOGIN GAGAL arg1=" + message.arg1
@@ -2976,6 +2990,70 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         stopPlayer();
         if (surfaceView != null) surfaceView.onPause();
         super.onPause();
+    }
+
+    // ---------------------------------------------------------- recovery -11302
+    // -11302 (EMSG_START_PLAY/5501) = LOGIN_USER_NOEXIST level-device:
+    // MediaRealPlayEx login ke kamera memakai token device yang di-cache
+    // SDK di USER_PWD_DB (password.txt) + CSFile.db. Bila cache itu basi
+    // (kredensial device berubah / sesi lama mati paksa), login cloud XM
+    // tetap BERHASIL dan SysGetDevEncToken tetap ret=0, tapi login RPS
+    // gagal terus. App asli tidak kena karena DB lokalnya sendiri sehat.
+    // Recovery: stop loop watchdog, SysLogout, hapus DB token device
+    // lokal (token akun di prefs dipertahankan), auto-login ulang agar
+    // SysGetDevEncToken mengambil token segar, lalu resume play.
+    // Dibatasi 1x per 2 menit agar tidak hammering server RPS.
+    // Manual equivalent: pm clear sample.ptzsample lalu login manual.
+    private void recoverStaleDeviceToken() {
+        long now = System.currentTimeMillis();
+        if (recovery11302InProgress) return;
+        if (now - lastRecovery11302Ms < 120000) {
+            log("BUG-11302: masih dalam jeda recovery, tidak mengulang play");
+            playRequested = false;
+            mainHandler.removeCallbacks(streamWatchdog);
+            return;
+        }
+        recovery11302InProgress = true;
+        lastRecovery11302Ms = now;
+        mainHandler.post(new Runnable() {
+            @Override public void run() {
+                try {
+                    log("BUG-11302 terdeteksi (LOGIN_USER_NOEXIST): reset token device lokal...");
+                    pendingResumePlay = playRequested;
+                    playRequested = false;
+                    mainHandler.removeCallbacks(streamWatchdog);
+                    stopPlayer();
+                    try {
+                        log("recovery11302: SysLogout ret=" + FunSDK.SysLogout(hUser, 0));
+                    } catch (Throwable ignored) {
+                    }
+                    File pwd = new File(getFilesDir(), "CSee/.ConfigPath/password.txt");
+                    boolean d1 = pwd.exists() && pwd.delete();
+                    File ext = getExternalFilesDir(null);
+                    boolean d2 = false;
+                    if (ext != null) {
+                        File cs = new File(ext, "CSee/CSFile.db");
+                        d2 = cs.exists() && cs.delete();
+                        new File(ext, "CSee/CSFile.db-wal").delete();
+                        new File(ext, "CSee/CSFile.db-shm").delete();
+                        new File(ext, "CSee/CSFile.db-journal").delete();
+                    }
+                    log("recovery11302: password.txt dihapus=" + d1 + " CSFile.db dihapus=" + d2);
+                    recovery11302InProgress = false;
+                    String saved = prefs != null ? prefs.getString("cur_params", "") : "";
+                    if (saved != null && saved.length() > 0) {
+                        log("recovery11302: auto-login ulang dengan token tersimpan...");
+                        tryAutoLogin();
+                    } else {
+                        pendingResumePlay = false;
+                        log("recovery11302: tidak ada token akun tersimpan — login manual XM sekarang, lalu Play Live.");
+                    }
+                } catch (Throwable th) {
+                    recovery11302InProgress = false;
+                    log("recovery11302 gagal: " + th);
+                }
+            }
+        });
     }
 
     // ---------------------------------------------------------- simpan login
