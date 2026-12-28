@@ -61,6 +61,7 @@ import java.util.regex.Pattern;
 
 import com.google.mediapipe.framework.image.BitmapImageBuilder;
 import com.google.mediapipe.framework.image.MPImage;
+import com.google.mediapipe.tasks.components.containers.Landmark;
 import com.google.mediapipe.tasks.components.containers.NormalizedLandmark;
 import com.google.mediapipe.tasks.core.BaseOptions;
 import com.google.mediapipe.tasks.vision.core.RunningMode;
@@ -205,6 +206,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile StableTrack lockedTrack = null;
     private int lockCandidateId = -1, lockConfirmCount = 0;
     private long lastFaceLogMs = 0;
+    private volatile int lastFaceRaw = -1; // jumlah wajah mentah FaceLandmarker (sebelum filter)
     private static final float CHILD_SIM_LOCK = 0.42f; // SFace: threshold match OpenCV 0.363
     private static final float CHILD_SIM_UNLOCK = 0.25f;
     private final ArrayList<StableTrack> stableTracks = new ArrayList<StableTrack>();
@@ -1505,8 +1507,11 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                         PoseLandmarker.PoseLandmarkerOptions.builder()
                                 .setBaseOptions(poseOpts)
                                 .setRunningMode(RunningMode.IMAGE)
-                                .setNumPoses(3)
-                                .setMinPoseDetectionConfidence(0.35f)
+                                .setNumPoses(2)
+                                // Menekan FP pose pada benda: tricycle pink
+                                // lolos di 0.35 (terbukti @0.77-0.85 di device).
+                                .setMinPoseDetectionConfidence(0.55f)
+                                .setMinPosePresenceConfidence(0.55f)
                                 .build());
                 BaseOptions faceOpts = BaseOptions.builder()
                         .setModelAssetPath("models/face_landmarker.task").build();
@@ -1515,6 +1520,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                                 .setBaseOptions(faceOpts)
                                 .setRunningMode(RunningMode.IMAGE)
                                 .setNumFaces(4)
+                                .setMinFaceDetectionConfidence(0.35f)
+                                .setMinFacePresenceConfidence(0.35f)
                                 .build());
                 BaseOptions embOpts = BaseOptions.builder()
                         .setModelAssetPath("models/sface_embedder.tflite").build();
@@ -1545,6 +1552,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 res = faceLandmarker.detect(image);
             }
             if (res == null) return out;
+            lastFaceRaw = res.faceLandmarks().size();
             for (java.util.List<NormalizedLandmark> lm : res.faceLandmarks()) {
                 if (lm.size() < 292) continue;
                 FaceDet f = new FaceDet();
@@ -1884,7 +1892,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         }
         if (now - lastFaceLogMs > 2000) {
             lastFaceLogMs = now;
-            StringBuilder sb = new StringBuilder("FACE n=" + faces.size()
+            StringBuilder sb = new StringBuilder("FACE raw=" + lastFaceRaw + " n=" + faces.size()
+                    + " galeri=" + childGallery.size()
                     + " kunci=" + (lockedTrack != null ? lockedTrack.id : -1));
             for (StableTrack tr : lastPublishedTracks) {
                 if (tr.faceAssigned) sb.append(String.format(" [trk%d sim=%.2f]", tr.id, tr.lastFaceSim));
@@ -2105,13 +2114,20 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 res = poseLandmarker.detect(image);
             }
             long inferMs = System.currentTimeMillis() - t0;
+            StringBuilder dbg = new StringBuilder();
             if (res != null) {
+                int poseIdx = -1;
                 for (java.util.List<NormalizedLandmark> lm : res.landmarks()) {
+                    poseIdx++;
                     float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
                     float visSum = 0;
                     int cnt = 0;
-                    for (NormalizedLandmark p : lm) {
+                    float[] visArr = new float[33];
+                    boolean hasVisArr = lm.size() >= 33;
+                    for (int li = 0; li < lm.size(); li++) {
+                        NormalizedLandmark p = lm.get(li);
                         float vis = p.visibility().isPresent() ? p.visibility().get() : 1f;
+                        if (hasVisArr && li < 33) visArr[li] = vis;
                         if (vis < 0.3f) continue;
                         if (p.x() < minX) minX = p.x();
                         if (p.x() > maxX) maxX = p.x();
@@ -2120,7 +2136,90 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                         visSum += vis;
                         cnt++;
                     }
-                    if (cnt < 8) continue;
+                    float avgVis = cnt > 0 ? visSum / cnt : 0f;
+                    // Syarat anatomi longgar: minimal satu bahu (11/12) dan
+                    // satu panggul (23/24) terlihat >=0.4. Pose halusinasi
+                    // pada benda (tricycle) tersaring di sini, orang asli
+                    // yang duduk/terhalang sebagian tetap lolos.
+                    boolean coreOk = !hasVisArr
+                            || ((visArr[11] >= 0.4f || visArr[12] >= 0.4f)
+                                && (visArr[23] >= 0.4f || visArr[24] >= 0.4f));
+                    if (dbg.length() > 0) dbg.append(' ');
+                    dbg.append(String.format("[cnt%d v%.2f core%d]", cnt, avgVis, coreOk ? 1 : 0));
+                    // Dump landmark kunci (nose, bahu, panggul, lutut, kaki)
+                    // + world-landmark utk analisis geometri FP vs orang asli.
+                    {
+                        int[] keyIdx = {0, 11, 12, 23, 24, 25, 26, 27, 28};
+                        StringBuilder kd = new StringBuilder("LM");
+                        for (int ki : keyIdx) {
+                            if (ki < lm.size()) {
+                                NormalizedLandmark p = lm.get(ki);
+                                float vv = p.visibility().isPresent() ? p.visibility().get() : -1f;
+                                kd.append(String.format(" %d:%.2f,%.2f,%.1f", ki, p.x(), p.y(), vv));
+                            }
+                        }
+                        try {
+                            if (res.worldLandmarks() != null && poseIdx < res.worldLandmarks().size()) {
+                                java.util.List<Landmark> wl = res.worldLandmarks().get(poseIdx);
+                                kd.append(" W");
+                                for (int ki : keyIdx) {
+                                    if (ki < wl.size()) {
+                                        Landmark wp = wl.get(ki);
+                                        kd.append(String.format(" %d:%.2f,%.2f,%.2f", ki, wp.x(), wp.y(), wp.z()));
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        dbg.append(kd);
+                    }
+                    // Filter geometri anatomi (world-landmark 3D): pose
+                    // halusinasi pada tricycle terbalik di gambar (hidung
+                    // di bawah panggul) dgn rasio lebar-bahu/panjang-torso
+                    // 0.25-0.39 (manusia ~0.7-0.9) dan shin/paha sampai 2.2
+                    // (manusia ~1.0). Ambang konservatif jauh dari manusia.
+                    boolean geoReject = false;
+                    if (hasVisArr && lm.size() >= 29) {
+                        float noseY = lm.get(0).y();
+                        float hipMidY = (lm.get(23).y() + lm.get(24).y()) / 2f;
+                        boolean upsideDown = noseY > hipMidY + 0.03f;
+                        float swRatio = -1f, legRatio = -1f;
+                        try {
+                            if (res.worldLandmarks() != null && poseIdx < res.worldLandmarks().size()) {
+                                java.util.List<Landmark> wl = res.worldLandmarks().get(poseIdx);
+                                if (wl.size() >= 29) {
+                                    Landmark sL = wl.get(11), sR = wl.get(12);
+                                    Landmark hL = wl.get(23), hR = wl.get(24);
+                                    float sw = (float) Math.sqrt(Math.pow(sL.x() - sR.x(), 2)
+                                            + Math.pow(sL.y() - sR.y(), 2) + Math.pow(sL.z() - sR.z(), 2));
+                                    float msx = (sL.x() + sR.x()) / 2f, msy = (sL.y() + sR.y()) / 2f, msz = (sL.z() + sR.z()) / 2f;
+                                    float mhx = (hL.x() + hR.x()) / 2f, mhy = (hL.y() + hR.y()) / 2f, mhz = (hL.z() + hR.z()) / 2f;
+                                    float torso = (float) Math.sqrt(Math.pow(msx - mhx, 2)
+                                            + Math.pow(msy - mhy, 2) + Math.pow(msz - mhz, 2));
+                                    if (torso > 0.05f) swRatio = sw / torso;
+                                    legRatio = 0f;
+                                    int[][] legs = {{23, 25, 27}, {24, 26, 28}};
+                                    for (int[] lg : legs) {
+                                        Landmark a = wl.get(lg[0]), b = wl.get(lg[1]), c = wl.get(lg[2]);
+                                        float thigh = (float) Math.sqrt(Math.pow(a.x() - b.x(), 2)
+                                                + Math.pow(a.y() - b.y(), 2) + Math.pow(a.z() - b.z(), 2));
+                                        float shin = (float) Math.sqrt(Math.pow(b.x() - c.x(), 2)
+                                                + Math.pow(b.y() - c.y(), 2) + Math.pow(b.z() - c.z(), 2));
+                                        if (thigh > 0.07f) legRatio = Math.max(legRatio, shin / thigh);
+                                    }
+                                }
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        geoReject = (upsideDown && swRatio > 0 && swRatio < 0.50f)
+                                || (swRatio > 0 && swRatio < 0.32f)
+                                || (legRatio > 1.8f);
+                        if (geoReject) {
+                            dbg.append(String.format(" REJgeo(up%d swr%.2f leg%.2f)",
+                                    upsideDown ? 1 : 0, swRatio, legRatio));
+                        }
+                    }
+                    if (cnt < 12 || !coreOk || geoReject) continue;
                     float w = maxX - minX, h = maxY - minY;
                     if (w < 0.02f || h < 0.05f) continue;
                     float x1 = clamp01(minX - w * 0.10f), y1 = clamp01(minY - h * 0.06f);
@@ -2128,15 +2227,32 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     if (x2 - x1 < 0.02f || y2 - y1 < 0.05f) continue;
                     float cx = (x1 + x2) / 2f, cy = (y1 + y2) / 2f;
                     if (!insideZone(cx, cy)) continue;
-                    float score = clamp01(visSum / cnt);
+                    float score = clamp01(avgVis);
                     out.add(new float[]{x1, y1, x2, y2, score});
                 }
             }
-            lastDetections = "pose:" + out.size();
+            // Dedup pose tumpang-tindih (lite kadang mengeluarkan dua pose
+            // nyaris sama untuk benda yang sama): IoU>0.40, skor tertinggi menang.
+            out.sort((a, b) -> Float.compare(b[4], a[4]));
+            ArrayList<float[]> dedup = new ArrayList<float[]>();
+            for (float[] cand : out) {
+                boolean dup = false;
+                for (float[] kept : dedup) {
+                    float ix1 = Math.max(cand[0], kept[0]), iy1 = Math.max(cand[1], kept[1]);
+                    float ix2 = Math.min(cand[2], kept[2]), iy2 = Math.min(cand[3], kept[3]);
+                    float inter = Math.max(0f, ix2 - ix1) * Math.max(0f, iy2 - iy1);
+                    float ua = (cand[2] - cand[0]) * (cand[3] - cand[1])
+                            + (kept[2] - kept[0]) * (kept[3] - kept[1]) - inter;
+                    if (ua > 0 && inter / ua > 0.40f) { dup = true; break; }
+                }
+                if (!dup) dedup.add(cand);
+            }
+            out = dedup;
+            lastDetections = "pose:" + out.size() + " " + dbg;
             long nowInf = System.currentTimeMillis();
             if (nowInf - lastInferLogMs > 5000) {
                 lastInferLogMs = nowInf;
-                log("AI infer=" + inferMs + "ms dets=" + out.size() + " (MediaPipe pose)");
+                log("AI infer=" + inferMs + "ms dets=" + out.size() + " (MediaPipe pose) " + dbg);
             }
         } catch (Throwable th) {
             log("AI pose model error: " + th);
