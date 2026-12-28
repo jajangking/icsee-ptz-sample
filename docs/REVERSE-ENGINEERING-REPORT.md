@@ -561,3 +561,27 @@ Batas bawah realistis tetap ~20% tinggi frame (≈4m di
 pojok jauh ruangan ini) — di bawah itu semua model yang
 diuji menyerah; sweep @640 berkala adalah opsi lanjutan
 bila perlu.
+
+## 17. Cold-start live terasa lama: watchdog salah tembak (28 Des 2026)
+
+Timeline cold-start terukur dari logcat (3 run): proses→
+`MediaRealPlayEx` hanya 0.2–0.7 dtk (init+auto-login lokal
+cepat), frame pertama (snapshot 5507) +2.6–3.4 dtk setelah
+play, notifikasi login-selesai 5501 +5–6 dtk. Sisi app sudah
+seawal mungkin (auto-play di surfaceChanged); sisa waktu
+adalah handshake RPS + keyframe di SDK.
+
+Bug nyata di sisi kita: `streamWatchdog` lama memakai ambang
+12 dtk dari `lastFrameMs` yang hanya diupdate msg statistik
+5508 — padahal 5508 pertama baru datang ~20–26 dtk setelah
+play mulai. Akibatnya stream yang sehat selalu di-restart
+watchdog di ~15 dtk (freeze+reload sesaat setelah live
+terbuka, teramati live). Fix: `lastFrameMs` juga diupdate
+snapshot 5507 sukses (arg1=0) dan ambang dinaikkan ke 35 dtk
+(> kadens statistik ~21 dtk). Pasca-fix 3 cold-start berturut:
+satu `MediaRealPlayEx` per start, tanpa restart tengah.
+
+`MediaSetFluency` diuji 3→1 (app asli default 6): waktu
+frame pertama tidak berubah bermakna (2.59–2.66 dtk vs
+2.62–3.35 dtk) — dibiarkan 1 untuk buffering lebih rendah
+(snapshot AI lebih segar), bukan untuk startup.

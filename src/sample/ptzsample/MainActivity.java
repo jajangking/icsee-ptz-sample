@@ -135,15 +135,20 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private boolean motionEnabled = false; // deteksi gerak dimatikan: fokus deteksi bayi (orang)
     private boolean grabInFlight = false;
     private long lastFrameMs = 0;
-    // Watchdog stream: bila tidak ada frame (msg 5508) >12 dtk padahal
-    // playing, stop + play ulang. Channel kamera bisa macet setelah
-    // sesi sebelumnya mati paksa (claim sukses tapi media tak mengalir,
-    // tombol Play lalu terdebounce selamanya tanpa watchdog ini).
+    // Watchdog stream: bila tidak ada frame (msg 5508, atau snapshot
+    // 5507 sukses) >35 dtk padahal playing, stop + play ulang.
+    // Channel kamera bisa macet setelah sesi sebelumnya mati paksa
+    // (claim sukses tapi media tak mengalir, tombol Play lalu
+    // terdebounce selamanya tanpa watchdog ini). Ambang 35 dtk
+    // (bukan 12): msg statistik 5508 pertama baru datang ~20-26 dtk
+    // setelah play mulai, jadi ambang 12 dtk dulu selalu salah tembak
+    // di awal sesi dan me-restart stream yang sehat (freeze+reload
+    // ~15 dtk setelah live terbuka, teramati 28 Des 2026).
     private final Runnable streamWatchdog = new Runnable() {
         @Override public void run() {
             if (playRequested && playerHandle >= 0
-                    && System.currentTimeMillis() - lastFrameMs > 12000) {
-                log("watchdog: tidak ada frame >12s, restart play");
+                    && System.currentTimeMillis() - lastFrameMs > 35000) {
+                log("watchdog: tidak ada frame >35s, restart play");
                 stopPlayer();
                 startPlay();
             }
@@ -846,7 +851,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // Log native app asli: TANPA MediaSetPlayViewAttr saat play mulai
             // (attr hanya dipasang MonitorActivity.aa saat layout single-window
             // berubah). Fluency dipasang handler 5517 asli (MediaSetFluency 3):
-            log("MediaSetFluency(3) ret=" + FunSDK.MediaSetFluency(ph, 3, 0));
+            log("MediaSetFluency(1) ret=" + FunSDK.MediaSetFluency(ph, 1, 0));
             updateSoundBtn();
             if (soundOn) {
                 log("MediaSetSound(100) ret=" + FunSDK.MediaSetSound(ph, 100, 0));
@@ -2973,7 +2978,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
 
         if (message.what == 5501 && message.arg1 == -11302) {
             // -11302 = LOGIN_USER_NOEXIST level-device (token lokal basi).
-            // Jangan biarkan watchdog mengulang play tiap 12 dtk.
+            // Jangan biarkan watchdog mengulang play berkala.
             recoverStaleDeviceToken();
             return 0;
         }
@@ -2981,6 +2986,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // MediaSnapImage selesai: mc.str = path jpg. File ai_tmp.jpg
             // diserahkan ke pipeline deteksi AI di HP; selain itu hanya
             // snapshot manual tombol.
+            if (message.arg1 == 0) lastFrameMs = System.currentTimeMillis();
             grabInFlight = false;
             final String path5507 = mc != null ? mc.str : null;
             log("MediaSnapImage selesai path=" + path5507);
