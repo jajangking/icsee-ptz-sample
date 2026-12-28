@@ -531,3 +531,18 @@ membaik ≥15% (kamera benar berpindah) — terverifikasi: `camVel`
 predict-step alpha-beta di tracker (box diprediksi pakai
 kecepatan sebelum EMA, menghilangkan lag permanen saat orang
 bergerak) dan clamp warp camShift ±0.06/snapshot.
+
+**Turun ke input 512 (28 Des 2026, keluhan infer berat):**
+Varian imgsz diuji offline pada 5 frame yang sama:
+@416 infer host ~2× lebih cepat tetapi **anak duduk
+membelakang hilang total** (skor <0.10, kasus utama di
+ruangan ini); @512 mempertahankan semua kasus (anak duduk
+0.68, berdiri 0.91, tricycle 0 deteksi bahkan di threshold
+0.10). INT8 dynamic quantization menghasilkan op
+`ConvInteger` yang tidak diimplementasikan ORT CPU
+(`NOT_IMPLEMENTED` saat load) — jalur itu ditolak.
+Yang dicolok: `yolo11n_pose512.onnx`. Infer device terukur
+**171–197ms** (sebelumnya 290–670ms @640). Deteksi channel
+di kode kini diturunkan dari rumus anchor YOLO11 terhadap
+ukuran input (`(S/8)²+(S/16)²+(S/32)²`), bukan hardcode 8400
+— di 512, `56×5376` juga habis dibagi 84.

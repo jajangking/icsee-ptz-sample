@@ -1466,7 +1466,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         synchronized (this) {
             if (aiSession != null || aiFailed) return aiSession;
             try {
-                InputStream in = getAssets().open("models/yolo11n_pose.onnx");
+                InputStream in = getAssets().open("models/yolo11n_pose512.onnx");
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[65536];
                 int n;
@@ -1485,7 +1485,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     else if (shape.length > 1 && shape[1] > 0) aiInputSize = (int) shape[1];
                 } catch (Throwable ignored) {
                 }
-                log("AI: model YOLO11n-pose (COCO 17kpt) dimuat (" + bytes.length + " byte) input=" + aiInputSize);
+                log("AI: model YOLO11n-pose-512 (COCO 17kpt) dimuat (" + bytes.length + " byte) input=" + aiInputSize);
             } catch (Throwable th) {
                 aiFailed = true;
                 log("AI: gagal memuat model (" + th + ")");
@@ -2254,7 +2254,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // membelakang & berdiri terdeteksi dgn keypoint masuk akal.
     // Preprocess WAJIB letterbox (jaga aspek rasio, pad abu 114) —
     // berbeda dengan NanoDet lama yang stretch 416.
-    // Output export Ultralytics pose 1 kelas: [1,56,8400]
+    // Output export Ultralytics pose 1 kelas @512: [1,56,5376]
     // (cx,cy,w,h,score, 17 keypoint COCO x3) dalam koordinat piksel
     // kanvas letterbox; di sini di-un-letterbox ke koordinat frame
     // ternormalisasi, lalu NMS IoU 0.45 + filter skeleton terbalik.
@@ -2305,10 +2305,16 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 fb.get(o);
                 int channels = 5;
                 // YOLO11n-pose 1 kelas: 4 box + 1 skor + 17 kpt x3 = 56 channel.
-                // Panjang output eksak di 640px: 56*8400 (cek dulu — 470400
-                // juga habis dibagi 5 sehingga logika lama bisa salah deteksi).
-                if (o.length == 56 * 8400) channels = 56;
-                else if (o.length % 5 != 0 && o.length % 84 == 0) channels = 84;
+                // Jumlah anchor YOLO11 = (S/8)^2+(S/16)^2+(S/32)^2 utk input S
+                // (640->8400, 512->5376, 416->3549... 416: 52^2+26^2+13^2=3549).
+                // Turunkan channel dari panjang output aktual — JANGAN hardcode
+                // 8400: di 512, 56*5376 juga habis dibagi 84 (jebakan salah deteksi).
+                int expAnch = (S / 8) * (S / 8) + (S / 16) * (S / 16) + (S / 32) * (S / 32);
+                if (expAnch > 0 && o.length % expAnch == 0) {
+                    int ch = o.length / expAnch;
+                    if (ch == 56 || ch == 84 || ch == 5) channels = ch;
+                }
+                if (channels == 5 && o.length % 5 != 0 && o.length % 84 == 0) channels = 84;
                 int nAnch = o.length / channels;
                 ArrayList<float[]> cand = new ArrayList<float[]>();
                 ArrayList<Float> topScores = new ArrayList<Float>();
