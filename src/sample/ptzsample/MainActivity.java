@@ -159,6 +159,9 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile int aiInputSize = 640;
     private volatile String lastDetections = "";
     private long lastGeoRejLogMs = 0;
+    // Deteksi pose mentah frame terakhir: [x1,y1,x2,y2, kpt17x3] ternormalisasi,
+    // untuk digambar sebagai skeleton di overlay (dicocokkan ke box terbit via IoU).
+    private volatile float[][] lastRawPoses = new float[0][];
     private volatile int aiOutProto = -1, aiOutBox = -1, aiOutCls = -1, aiOutCoeff = -1;
     private volatile float[] lastMotionBox = null;
     private volatile long lastMotionMs = 0;
@@ -1057,6 +1060,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     // DrawNative bawaan GLSurfaceView20 di onDrawFrame yang sama.
     class AiOverlayView extends GLSurfaceView20 {
         volatile float[][] personBoxes = new float[0][];
+        volatile float[][] poseKpts = new float[0][]; // keypoint COCO per box (51 nilai), sejajar personBoxes
         volatile float[] childBox = null; // kotak anak terkunci (cyan)
         volatile float[][] tvBoxes = new float[0][];
         volatile float[][] motionBoxes = new float[0][];
@@ -1139,15 +1143,16 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (boxGrabMs > 0) {
                 float age = Math.min(0.6f, Math.max(0f,
                         (System.currentTimeMillis() - boxGrabMs) / 1000f));
-                ageBox = Math.min(0.8f, Math.max(0f,
+                ageBox = Math.min(0.6f, Math.max(0f,
                         (System.currentTimeMillis() - boxGrabMs) / 1000f));
-                sx = Math.max(-0.35f, Math.min(0.35f, camVelX * age * 0.7f));
-                sy = Math.max(-0.35f, Math.min(0.35f, camVelY * age * 0.7f));
+                sx = Math.max(-0.25f, Math.min(0.25f, camVelX * age * 0.7f));
+                sy = Math.max(-0.25f, Math.min(0.25f, camVelY * age * 0.7f));
             }
             float[][] pB = shifted(personBoxes, sx, sy, ageBox);
             float[][] tB = shifted(tvBoxes, sx, sy, ageBox);
             float[][] mB = shifted(motionBoxes, sx, sy, ageBox);
             drawBoxes(pB, 0.25f, 1.0f, 0.45f, 1.0f);
+            drawPoseSkeleton(pB);
             float[][] cB = childBox != null ? shifted(new float[][]{childBox}, sx, sy, ageBox) : null;
             drawBoxes(cB, 0.1f, 0.9f, 1.0f, 1.0f);
             drawBoxes(tB, 0.85f, 0.5f, 1.0f, 1.0f);
@@ -1188,6 +1193,54 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
 
         private void addVert(ArrayList<Float> v, float x, float y) {
             v.add(x); v.add(y);
+        }
+
+        // Skeleton COCO 17 titik: garis cyan antar titik kunci (bila kedua
+        // ujung vis>=0.3) + titik kuning kecil. Offset per orang diambil
+        // dari selisih box bergeser vs box asli (kompensasi kamera +
+        // ekstrapolasi kecepatan yang sama dgn kotaknya).
+        private static final int[][] COCO_PAIRS = {
+            {0, 1}, {0, 2}, {1, 3}, {2, 4}, {0, 5}, {0, 6},
+            {5, 7}, {7, 9}, {6, 8}, {8, 10}, {5, 6}, {5, 11}, {6, 12},
+            {11, 12}, {11, 13}, {13, 15}, {12, 14}, {14, 16}
+        };
+
+        private void drawPoseSkeleton(float[][] shiftedBoxes) {
+            float[][] pkAll = poseKpts;
+            float[][] raw = personBoxes;
+            if (pkAll == null || pkAll.length == 0) return;
+            ArrayList<Float> lines = new ArrayList<Float>();
+            ArrayList<Float> dots = new ArrayList<Float>();
+            for (int i = 0; i < pkAll.length; i++) {
+                float[] kp = pkAll[i];
+                if (kp == null || kp.length < 51) continue;
+                float ox = 0f, oy = 0f;
+                if (shiftedBoxes != null && i < shiftedBoxes.length && raw != null
+                        && i < raw.length && shiftedBoxes[i] != null && raw[i] != null
+                        && shiftedBoxes[i].length >= 4 && raw[i].length >= 4) {
+                    ox = shiftedBoxes[i][0] - raw[i][0];
+                    oy = shiftedBoxes[i][1] - raw[i][1];
+                }
+                for (int[] pr : COCO_PAIRS) {
+                    int a = pr[0] * 3, b = pr[1] * 3;
+                    if (kp[a + 2] < 0.3f || kp[b + 2] < 0.3f) continue;
+                    addVert(lines, gx(kp[a] + ox), gy(kp[a + 1] + oy));
+                    addVert(lines, gx(kp[b] + ox), gy(kp[b + 1] + oy));
+                }
+                float hs = 0.005f; // setengah ukuran titik (norm)
+                for (int j = 0; j < 17; j++) {
+                    if (kp[j * 3 + 2] < 0.3f) continue;
+                    float cx = kp[j * 3] + ox, cy = kp[j * 3 + 1] + oy;
+                    addVert(dots, gx(cx - hs), gy(cy - hs));
+                    addVert(dots, gx(cx + hs), gy(cy - hs));
+                    addVert(dots, gx(cx + hs), gy(cy + hs));
+                    addVert(dots, gx(cx - hs), gy(cy - hs));
+                    addVert(dots, gx(cx + hs), gy(cy + hs));
+                    addVert(dots, gx(cx - hs), gy(cy + hs));
+                }
+            }
+            if (!lines.isEmpty()) drawVerts(lines, 0.15f, 0.95f, 1.0f, 1.0f, GLES20.GL_LINES);
+            if (!dots.isEmpty()) drawVerts(dots, 1.0f, 0.85f, 0.2f, 1.0f, GLES20.GL_TRIANGLES);
         }
 
         private void drawBoxes(float[][] boxes, float r, float g, float b, float a) {
@@ -1283,8 +1336,8 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                 if (b.length >= 4) {
                     float ox = sx, oy = sy;
                     if (b.length > 6 && ageSec > 0) {
-                        ox += Math.max(-0.35f, Math.min(0.35f, b[5] * ageSec));
-                        oy += Math.max(-0.35f, Math.min(0.35f, b[6] * ageSec));
+                        ox += Math.max(-0.25f, Math.min(0.25f, b[5] * ageSec));
+                        oy += Math.max(-0.25f, Math.min(0.25f, b[6] * ageSec));
                     }
                     b[0] += ox; b[2] += ox;
                     b[1] += oy; b[3] += oy;
@@ -1462,6 +1515,21 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             if (surfaceView instanceof AiOverlayView) {
                 AiOverlayView ovp = (AiOverlayView) surfaceView;
                 ovp.personBoxes = persons.toArray(new float[0][]);
+                // Skeleton pose: cocokkan tiap box terbit ke deteksi pose
+                // mentah dgn IoU tertinggi (>0.25), keypointnya digambar overlay.
+                float[][] rpAll = lastRawPoses;
+                float[][] pk = new float[persons.size()][];
+                for (int i = 0; i < persons.size(); i++) {
+                    float bestIou = 0.25f;
+                    for (float[] rp : rpAll) {
+                        float v = boxIou(persons.get(i), rp);
+                        if (v > bestIou) {
+                            bestIou = v;
+                            pk[i] = java.util.Arrays.copyOfRange(rp, 4, 55);
+                        }
+                    }
+                }
+                ovp.poseKpts = pk;
                 ovp.boxGrabMs = curGrabMs;
                 ovp.camVelX = camVelX;
                 ovp.camVelY = camVelY;
@@ -2053,19 +2121,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // >0.15 dengan >=2 box terbit) bukan orang tambahan.
             if (overlapCount >= 2) dup = true;
             if (!dup) {
-                // Coast: majukan kotak mengikuti kecepatan track selama
-                // belum terlihat lagi (maksimal 1 dtk prediksi).
-                // Indeks 5,6 = kecepatan track (dipakai GL untuk ekstrapolasi
-                // halus antar-update deteksi).
+                // Coast/ekstrapolasi kecepatan HANYA di overlay GL
+                // (AiOverlayView.shifted via pb[5,6]). Dulu di sini juga
+                // di-bake (vel*coast) -> prediksi ganda -> box overshoot
+                // lalu snap balik tiap snapshot = geter yang terlihat.
                 float[] pb = new float[7];
                 System.arraycopy(tr.box, 0, pb, 0, Math.min(5, tr.box.length));
                 pb[5] = tr.velX;
                 pb[6] = tr.velY;
-                float coast = Math.min(0.5f, (now - tr.seenMs) / 1000f);
-                if (coast > 0) {
-                    pb[0] += tr.velX * coast; pb[2] += tr.velX * coast;
-                    pb[1] += tr.velY * coast; pb[3] += tr.velY * coast;
-                }
                 // Jangan terbitkan box yang terlempar jauh keluar frame
                 // oleh ekstrapolasi coast (terlihat sebagai FP di tepi).
                 for (int qi = 0; qi < 4; qi++) {
@@ -2133,7 +2196,13 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             float ncx = (d[0] + d[2]) / 2f, ncy = (d[1] + d[3]) / 2f;
             float cdist = (float) Math.hypot(ncx - prevCx, ncy - prevCy);
             if (cdist >= 0.005f) {
-                for (int k = 0; k < 4; k++) tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
+                // Deadband per-koordinat: jitter sub-piksel/ekstensi lengan
+                // tidak menggerakkan tepi kotak (sumber geter saat diam).
+                for (int k = 0; k < 4; k++) {
+                    if (Math.abs(d[k] - tr.box[k]) > 0.004f) {
+                        tr.box[k] = (1 - alpha) * tr.box[k] + alpha * d[k];
+                    }
+                }
             }
             tr.box[4] = (1 - alpha) * tr.box[4] + alpha * d[4];
             if (tr.box[4] > tr.peakScore) tr.peakScore = tr.box[4];
@@ -2272,6 +2341,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     if (!overlap) kept.add(cd);
                 }
                 int geoRej = 0;
+                ArrayList<float[]> rawPoses = new ArrayList<float[]>();
                 for (float[] cd : kept) {
                     float x1 = clamp01(cd[2]), y1 = clamp01(cd[3]);
                     float x2 = clamp01(cd[4]), y2 = clamp01(cd[5]);
@@ -2300,7 +2370,14 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                         }
                     }
                     out.add(new float[]{x1, y1, x2, y2, cd[0]});
+                    if (cd.length >= 57) {
+                        float[] rp = new float[55];
+                        System.arraycopy(cd, 2, rp, 0, 4);
+                        System.arraycopy(cd, 6, rp, 4, 51);
+                        rawPoses.add(rp);
+                    }
                 }
+                lastRawPoses = rawPoses.toArray(new float[0][]);
                 if (geoRej > 0) {
                     long nowGeo = System.currentTimeMillis();
                     if (nowGeo - lastGeoRejLogMs > 5000) {

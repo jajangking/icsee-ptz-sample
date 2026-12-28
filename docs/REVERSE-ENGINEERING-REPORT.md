@@ -504,3 +504,17 @@ infer 290–670ms, tricycle di frame tidak dapat box, anak duduk
 + ibu dapat box benar, wajah SCRFD/ArcFace tidak berubah.
 `s-pose` (39MB) diuji juga — tidak jauh lebih baik, tidak dipakai.
 File lama `yolo11_bayi.onnx` tetap di repo (dipakai `server/detect.py`).
+
+**Tampilan pose + stabilisasi box (28 Des 2026, keluhan "pose tidak
+tampil, box geter"):** keypoint COCO kini digambar sebagai
+skeleton cyan + titik kuning di overlay GL (dicocokkan ke box
+terbit via IoU; garis hanya bila kedua ujung vis≥0.3). Sumber
+geter utama ditemukan: ekstrapolasi kecepatan dihitung **dua
+kali** — publish me-coast box (`vel*coast` s.d. 0.5 dtk) lalu
+overlay menambah `vel*age` lagi, sehingga box overshoot lalu
+snap balik tiap snapshot. Coast-bake dihapus (ekstrapolasi
+tinggal di overlay, cap 0.6 dtk/±0.25), ditambah deadband
+per-koordinat 0.004 di update tracker. Log BOX sesudahnya
+konstan saat subjek diam; skeleton mengikuti deteksi mentah
+per snapshot (~2 fps) sehingga titiknya masih bisa lompat
+antar-frame saat bergerak cepat.
