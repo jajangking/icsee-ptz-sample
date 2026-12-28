@@ -546,3 +546,18 @@ Yang dicolok: `yolo11n_pose512.onnx`. Infer device terukur
 di kode kini diturunkan dari rumus anchor YOLO11 terhadap
 ukuran input (`(S/8)²+(S/16)²+(S/32)²`), bukan hardcode 8400
 — di 512, `56×5376` juga habis dibagi 84.
+
+**Batas deteksi anak kecil + gerbang publish (28 Des 2026):**
+Uji skala offline (anak berdiri ditempel ke background kosong
+di berbagai ukuran): @512 ≈ @640 sampai tinggi anak ~28%
+frame (0.58 vs 0.68); di 22% keduanya ~0.42–0.50; di 17%
+640=0.28 vs 512=0.07. Pembatas praktis ternyata gerbang
+publish tracker (peak≥0.58 dari era model deteksi FP-tinggi),
+bukan resolusi: sweep @512 pada 18 frame kamera tersimpan
+menunjukkan **0 deteksi ≥0.30 pada semua frame kosong/
+tricycle/sofa**, jadi gerbang dilonggarkan ke peak≥0.48 /
+current≥0.38 agar anak agak jauh (mentah ~0.50) tetap terbit.
+Batas bawah realistis tetap ~20% tinggi frame (≈4m di
+pojok jauh ruangan ini) — di bawah itu semua model yang
+diuji menyerah; sweep @640 berkala adalah opsi lanjutan
+bila perlu.

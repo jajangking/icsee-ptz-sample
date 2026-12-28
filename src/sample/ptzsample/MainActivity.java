@@ -2095,12 +2095,15 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
             // Kotak terlalu kecil (foto/mainan kecil) tidak diterbitkan:
             // orang sungguhan dalam ruangan selalu jauh lebih besar.
             // Latch skor puncak: track hanya tampil setelah skor halusnya
-            // pernah >=0.58 dan masih >=0.45. Benda mirip-orang yang hanya mencapai ~0.5
-            // (boneka di sepeda, tirai, foto) tidak pernah tampil, sedangkan
-            // orang asli tetap tampil saat skornya turun sesaat (histeresis
-            // anti-kedip di batas bawah 0.32).
+            // pernah >=0.48 dan masih >=0.38. Gerbang lama 0.58/0.45 dari
+            // era model deteksi (FP tricycle 0.49-0.58); YOLO-pose @512
+            // terbukti 0 deteksi >=0.30 pada semua frame kosong/tricycle/
+            // sofa yang diuji, jadi gerbang diturunkan agar anak yang
+            // agak jauh (skor mentah ~0.50 di 22% tinggi frame, uji skala
+            // offline) tetap bisa terbit. Orang asli tetap tampil saat
+            // skornya turun sesaat (histeresis anti-kedip).
             float bcx = (tr.box[0] + tr.box[2]) / 2f, bcy = (tr.box[1] + tr.box[3]) / 2f;
-            if (tr.peakScore >= 0.58f && tr.box[4] >= 0.45f
+            if (tr.peakScore >= 0.48f && tr.box[4] >= 0.38f
                     && (tr.hits >= 2 || tr.box[4] >= 0.65f)
                     && bcx >= -0.05f && bcx <= 1.05f && bcy >= -0.05f && bcy <= 1.05f
                     && (tr.box[3] - tr.box[1]) >= 0.12f) pub.add(tr);
