@@ -158,6 +158,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
     private volatile boolean aiFailed = false;
     private volatile int aiInputSize = 640;
     private volatile String lastDetections = "";
+    private long lastGeoRejLogMs = 0;
     private volatile int aiOutProto = -1, aiOutBox = -1, aiOutCls = -1, aiOutCoeff = -1;
     private volatile float[] lastMotionBox = null;
     private volatile long lastMotionMs = 0;
@@ -1410,7 +1411,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         synchronized (this) {
             if (aiSession != null || aiFailed) return aiSession;
             try {
-                InputStream in = getAssets().open("models/yolo11_bayi.onnx");
+                InputStream in = getAssets().open("models/yolo11n_pose.onnx");
                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[65536];
                 int n;
@@ -1429,7 +1430,7 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     else if (shape.length > 1 && shape[1] > 0) aiInputSize = (int) shape[1];
                 } catch (Throwable ignored) {
                 }
-                log("AI: model YOLO11-bayi dimuat (" + bytes.length + " byte) input=" + aiInputSize);
+                log("AI: model YOLO11n-pose (COCO 17kpt) dimuat (" + bytes.length + " byte) input=" + aiInputSize);
             } catch (Throwable th) {
                 aiFailed = true;
                 log("AI: gagal memuat model (" + th + ")");
@@ -2159,14 +2160,17 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
         return ua > 0 ? inter / ua : 0f;
     }
 
-    // YOLO11n fine-tune (kelas tunggal "person") via ONNX Runtime.
-    // Latar belakang: lihat docs/AI-RESEARCH.md + dataset frame kamera
-    // sendiri (bayi berbagai pose + hard-negative tirai/boneka/foto).
+    // YOLO11n-pose pretrained COCO via ONNX Runtime (28 Des 2026,
+    // menggantikan yolo11_bayi deteksi-only yg FP pada tricycle).
+    // Latar belakang: lihat docs/AI-RESEARCH.md. Validasi offline pada
+    // frame kamera nyata: 0 FP di tricycle tegak/jatuh, anak duduk
+    // membelakang & berdiri terdeteksi dgn keypoint masuk akal.
     // Preprocess WAJIB letterbox (jaga aspek rasio, pad abu 114) —
     // berbeda dengan NanoDet lama yang stretch 416.
-    // Output export Ultralytics 1 kelas: [1,5,8400] (cx,cy,w,h,score)
-    // dalam koordinat piksel kanvas letterbox; di sini di-un-letterbox
-    // ke koordinat frame ternormalisasi, lalu NMS IoU 0.45.
+    // Output export Ultralytics pose 1 kelas: [1,56,8400]
+    // (cx,cy,w,h,score, 17 keypoint COCO x3) dalam koordinat piksel
+    // kanvas letterbox; di sini di-un-letterbox ke koordinat frame
+    // ternormalisasi, lalu NMS IoU 0.45 + filter skeleton terbalik.
     private long lastInferLogMs = 0;
 
     private ArrayList<float[]> runPersonModel(Bitmap bmp) {
@@ -2207,18 +2211,22 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     result = session.run(Collections.singletonMap(inName, input));
                 }
                 long inferMs = System.currentTimeMillis() - inferT0;
-                // Output pertama: [1, C, N]. Model 1 kelas: C=5.
+                // Output pertama: [1, C, N]. Model pose 1 kelas: C=56.
                 OnnxTensor ot = (OnnxTensor) result.get(0);
                 java.nio.FloatBuffer fb = ot.getFloatBuffer();
                 float[] o = new float[fb.remaining()];
                 fb.get(o);
                 int channels = 5;
-                if (o.length % 5 != 0 && o.length % 84 == 0) channels = 84;
+                // YOLO11n-pose 1 kelas: 4 box + 1 skor + 17 kpt x3 = 56 channel.
+                // Panjang output eksak di 640px: 56*8400 (cek dulu — 470400
+                // juga habis dibagi 5 sehingga logika lama bisa salah deteksi).
+                if (o.length == 56 * 8400) channels = 56;
+                else if (o.length % 5 != 0 && o.length % 84 == 0) channels = 84;
                 int nAnch = o.length / channels;
                 ArrayList<float[]> cand = new ArrayList<float[]>();
                 ArrayList<Float> topScores = new ArrayList<Float>();
                 for (int i = 0; i < nAnch; i++) {
-                    float sc = channels == 5 ? o[4 * nAnch + i] : o[4 * nAnch + i];
+                    float sc = o[4 * nAnch + i];
                     if (sc < 0.20f) continue;
                     topScores.add(sc);
                     float cx = o[i], cy = o[nAnch + i];
@@ -2228,7 +2236,19 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     float x2 = ((cx + w / 2f) - padX) / nw;
                     float y2 = ((cy + h / 2f) - padY) / nh;
                     if (x2 - x1 < 0.02f || y2 - y1 < 0.03f) continue;
-                    cand.add(new float[]{sc, 0, x1, y1, x2, y2});
+                    if (channels == 56) {
+                        // [sc,0,x1,y1,x2,y2, kpt0x,kpt0y,kpt0v, ... kpt16] ternormalisasi
+                        float[] cd = new float[6 + 51];
+                        cd[0] = sc; cd[2] = x1; cd[3] = y1; cd[4] = x2; cd[5] = y2;
+                        for (int j = 0; j < 17; j++) {
+                            cd[6 + 3 * j] = (o[(5 + 3 * j) * nAnch + i] - padX) / nw;
+                            cd[6 + 3 * j + 1] = (o[(6 + 3 * j) * nAnch + i] - padY) / nh;
+                            cd[6 + 3 * j + 2] = o[(7 + 3 * j) * nAnch + i];
+                        }
+                        cand.add(cd);
+                    } else {
+                        cand.add(new float[]{sc, 0, x1, y1, x2, y2});
+                    }
                 }
                 topScores.sort((a, b) -> Float.compare(b, a));
                 StringBuilder allDet = new StringBuilder();
@@ -2251,13 +2271,42 @@ public class MainActivity extends Activity implements IFunSDKResult, SurfaceHold
                     }
                     if (!overlap) kept.add(cd);
                 }
+                int geoRej = 0;
                 for (float[] cd : kept) {
                     float x1 = clamp01(cd[2]), y1 = clamp01(cd[3]);
                     float x2 = clamp01(cd[4]), y2 = clamp01(cd[5]);
                     if (x2 - x1 < 0.02f || y2 - y1 < 0.03f) continue;
                     float cx = (x1 + x2) / 2f, cy = (y1 + y2) / 2f;
                     if (!insideZone(cx, cy)) continue;
+                    // Filter skeleton terbalik dari keypoint COCO (hanya bila
+                    // visibilitas titik kunci meyakinkan): hidung jauh di
+                    // bawah panggul DAN ada pergelangan kaki di atas panggul.
+                    // Orang asli yang membungkuk/duduk tidak memenuhi keduanya.
+                    if (cd.length >= 57) {
+                        float boxH = Math.max(0.01f, cd[5] - cd[3]);
+                        float noseY = cd[6 + 1], noseV = cd[6 + 2];
+                        float hLY = cd[6 + 3 * 11 + 1], hLv = cd[6 + 3 * 11 + 2];
+                        float hRY = cd[6 + 3 * 12 + 1], hRv = cd[6 + 3 * 12 + 2];
+                        float aLY = cd[6 + 3 * 15 + 1], aLv = cd[6 + 3 * 15 + 2];
+                        float aRY = cd[6 + 3 * 16 + 1], aRv = cd[6 + 3 * 16 + 2];
+                        if (noseV >= 0.6f && hLv >= 0.5f && hRv >= 0.5f) {
+                            float hipMidY = (hLY + hRY) / 2f;
+                            boolean ankleAbove = (aLv >= 0.6f && aLY < hipMidY - 0.10f * boxH)
+                                    || (aRv >= 0.6f && aRY < hipMidY - 0.10f * boxH);
+                            if (ankleAbove && noseY > hipMidY + 0.25f * boxH) {
+                                geoRej++;
+                                continue;
+                            }
+                        }
+                    }
                     out.add(new float[]{x1, y1, x2, y2, cd[0]});
+                }
+                if (geoRej > 0) {
+                    long nowGeo = System.currentTimeMillis();
+                    if (nowGeo - lastGeoRejLogMs > 5000) {
+                        lastGeoRejLogMs = nowGeo;
+                        log("AI pose REJgeo x" + geoRej + " (skeleton terbalik)");
+                    }
                 }
             } finally {
                 if (result != null) result.close();

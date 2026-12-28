@@ -471,3 +471,36 @@ langsung menyembuhkan.
 
 **Recovery manual bila tombol perlu:** `adb shell pm clear
 sample.ptzsample`, buka app, login manual, Play Live.
+
+## 16. Ganti sumber orang: deteksi `yolo11_bayi` → YOLO11n-pose (28 Des 2026)
+
+Branch `mediapipe-full` ditinggalkan: PoseLandmarker lite
+menghalusinasi skeleton penuh pada tricycle pink (kaki/bahu
+mustahil secara world-landmark) dan melewatkan anak duduk
+membelakang. FP tricycle juga penyakit model deteksi lama
+(`yolo11_bayi.onnx`, detection-only `[1,5,8400]`): 0.49–0.58
+pada tricycle tegak/jatuh di frame uji offline.
+
+Pengganti: **YOLO11n-pose pretrained COCO** (17 keypoint,
+output `[1,56,8400]`), di-export ONNX opset 12 dari bobot resmi
+Ultralytics (`yolo11n-pose.pt` v8.3.0) → `third_party/onnx/yolo11n_pose.onnx`
+(12MB). Validasi offline (onnxruntime host, letterbox identik
+kode Android) pada 5 frame kamera nyata:
+
+| Frame | det lama | n-pose |
+|---|---|---|
+| Tricycle tegak, ruangan kosong | 2 FP (0.49/0.29) | **0 det** |
+| Tricycle jatuh, ruangan kosong | 1 FP (0.58) | **0 det** |
+| Anak duduk membelakang + ibu | 0.87/0.97 (+1 FP) | 0.88/0.94, keypoint waras |
+| Anak berdiri profil | 0.94 (+1 FP) | 0.91, vis nose rendah (profil) benar |
+
+Integrasi di `runPersonModel`: channel dideteksi dari panjang
+output eksak (`56*8400`), keypoint COCO ditempel ke kandidat
+(indeks 6+), NMS/tracker tidak berubah, plus filter skeleton
+terbalik (`REJgeo`: hidung jauh di bawah panggul + pergelangan
+kaki di atas panggul, digerbang visibilitas ≥0.5–0.6 — orang
+membungkuk/duduk tidak memenuhi). Terverifikasi live di device:
+infer 290–670ms, tricycle di frame tidak dapat box, anak duduk
++ ibu dapat box benar, wajah SCRFD/ArcFace tidak berubah.
+`s-pose` (39MB) diuji juga — tidak jauh lebih baik, tidak dipakai.
+File lama `yolo11_bayi.onnx` tetap di repo (dipakai `server/detect.py`).
